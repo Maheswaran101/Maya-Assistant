@@ -715,21 +715,41 @@ async function setupTauriWindow() {
 }
 
 let mascotPointerDown: { x: number; y: number } | null = null;
+let mascotDragging = false;
+
 mascot.addEventListener("pointerdown", (event) => {
   const e = event as PointerEvent;
+  if (e.button !== 0) return;
   mascotPointerDown = { x: e.clientX, y: e.clientY };
+  mascotDragging = false;
 });
-mascot.addEventListener("pointerup", (event) => {
-  if (!mascotPointerDown) return;
-  const e = event as PointerEvent;
-  const dx = Math.abs(e.clientX - mascotPointerDown.x);
-  const dy = Math.abs(e.clientY - mascotPointerDown.y);
+
+window.addEventListener("pointermove", (event) => {
+  if (!mascotPointerDown || mascotDragging) return;
+  const dx = event.clientX - mascotPointerDown.x;
+  const dy = event.clientY - mascotPointerDown.y;
+  if (Math.hypot(dx, dy) > 4) {
+    mascotDragging = true;
+    mascotPointerDown = null;
+    if (isTauri) {
+      void import("@tauri-apps/api/window")
+        .then(({ getCurrentWindow }) => getCurrentWindow().startDragging())
+        .catch((err) => console.error("Drag failed:", err));
+    }
+  }
+});
+
+window.addEventListener("pointerup", (event) => {
+  const wasPending = mascotPointerDown !== null;
+  const wasDragging = mascotDragging;
   mascotPointerDown = null;
+  mascotDragging = false;
   // Short left-click toggles Maya ON <-> OFF immediately; dragging moves her smoothly.
-  if (e.button === 0 && dx < 6 && dy < 6) {
+  if (wasPending && !wasDragging && event.button === 0) {
     void handleActivate();
   }
 });
+
 mascot.addEventListener("dblclick", () => {
   void setCompactMode(!compactMode);
 });
