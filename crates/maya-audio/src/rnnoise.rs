@@ -24,6 +24,7 @@ pub struct DenoiseResult {
 pub struct RnnoisePipeline {
     state: Box<DenoiseState<'static>>,
     pending_48k: Vec<f32>,
+    speech_hangover: u8,
 }
 
 impl Default for RnnoisePipeline {
@@ -37,13 +38,29 @@ impl RnnoisePipeline {
         Self {
             state: DenoiseState::new(),
             pending_48k: Vec::with_capacity(RNNOISE_FRAME_SIZE * 2),
+            speech_hangover: 0,
         }
     }
 
     /// Clears buffered samples when pausing or starting a fresh voice session.
     pub fn reset(&mut self) {
         self.pending_48k.clear();
+        self.speech_hangover = 0;
         self.state = DenoiseState::new();
+    }
+
+    /// Returns `true` when this denoised chunk likely contains near-field user speech
+    /// (with hangover frames so word endings are never clipped).
+    pub fn should_forward_speech(&mut self, vad_probability: f32, threshold: f32) -> bool {
+        if vad_probability >= threshold {
+            self.speech_hangover = 12;
+            true
+        } else if self.speech_hangover > 0 {
+            self.speech_hangover -= 1;
+            true
+        } else {
+            false
+        }
     }
 
     /// Denoises a base64-encoded 16 kHz mono PCM16 chunk using RNNoise neural filtering.
@@ -120,5 +137,17 @@ mod tests {
         let _ = pipe.denoise_pcm16_base64(&tiny_b64);
         pipe.reset();
         assert!(pipe.pending_48k.is_empty());
+        assert_eq!(pipe.speech_hangover, 0);
+    }
+
+    #[test]
+    fn vad_gate_holds_hangover_then_suppresses_background() {
+        let mut pipe = RnnoisePipeline::new();
+        assert!(!pipe.should_forward_speech(0.1, 0.45));
+        assert!(pipe.should_forward_speech(0.8, 0.45));
+        for _ in 0..12 {
+            assert!(pipe.should_forward_speech(0.1, 0.45));
+        }
+        assert!(!pipe.should_forward_speech(0.1, 0.45));
     }
 }

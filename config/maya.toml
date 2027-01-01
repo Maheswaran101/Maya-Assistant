@@ -30,7 +30,7 @@ categories = [
 [observer]
 # Explicitly opt-in: add only project folders Maya is allowed to observe.
 enabled = false
-approved_folders = []
+approved_folders = ["C:\\Maya-Assistant"]
 allow_continuous_screenshots = false
 allow_keystroke_logging = false
 

@@ -72,6 +72,49 @@ impl CuaDriver for NativeCuaDriver {
 
     fn execute(&self, action: &CuaAction) -> Result<CuaResult, CuaError> {
         match action {
+            CuaAction::FocusWindow { title_contains } => {
+                let target = Self::validate_app_name(title_contains)?;
+                #[cfg(target_os = "windows")]
+                {
+                    let escaped = target.replace('\'', "''");
+                    let script = format!(
+                        "$p = Get-Process | Where-Object {{ $_.MainWindowTitle -like '*{escaped}*' }} | Select-Object -First 1; if (-not $p) {{ throw 'Window not found' }}; $ws = New-Object -ComObject WScript.Shell; $ws.AppActivate($p.Id) | Out-Null; $p.MainWindowTitle"
+                    );
+                    return Self::run_powershell(&script);
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    Err(CuaError::Driver(format!(
+                        "Focusing window '{target}' requires Windows host desktop"
+                    )))
+                }
+            }
+            CuaAction::InspectUiTree => {
+                #[cfg(target_os = "windows")]
+                {
+                    let script = r#"
+Add-Type -AssemblyName UIAutomationClient
+$root = [System.Windows.Automation.AutomationElement]::FocusedElement
+if (-not $root) { $root = [System.Windows.Automation.AutomationElement]::RootElement }
+$win = $root
+while ($win -and $win.Current.ControlType.ProgrammaticName -ne 'ControlType.Window' -and $win.Current.ControlType.ProgrammaticName -ne 'ControlType.Pane') {
+  $parent = [System.Windows.Automation.TreeWalker]::RawViewWalker.GetParent($win)
+  if (-not $parent -or $parent -eq [System.Windows.Automation.AutomationElement]::RootElement) { break }
+  $win = $parent
+}
+$cond = [System.Windows.Automation.Condition]::TrueCondition
+$items = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond) | Select-Object -First 40
+$items | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName): $($_.Current.Name)" } | Where-Object { $_ -notmatch ':\s*$' }
+"#;
+                    return Self::run_powershell(script);
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    Err(CuaError::Driver(
+                        "UI Automation tree inspection requires Windows host desktop".to_string(),
+                    ))
+                }
+            }
             CuaAction::OpenApp { name } => {
                 let app = Self::validate_app_name(name)?;
                 #[cfg(target_os = "windows")]

@@ -922,26 +922,34 @@ async fn start_live_voice(app: AppHandle, state: State<'_, AppState>) -> Result<
 
 #[tauri::command]
 async fn send_live_audio(state: State<'_, AppState>, pcm16_base64: String) -> Result<f32, String> {
-    let denoised = {
+    let (denoised, forward) = {
         let mut den = state
             .denoiser
             .lock()
             .map_err(|_| "failed to lock RNNoise denoiser".to_string())?;
-        den.denoise_pcm16_base64(&pcm16_base64)
+        match den.denoise_pcm16_base64(&pcm16_base64) {
+            Some(clean) => {
+                let fwd = den.should_forward_speech(clean.vad_probability, 0.45);
+                (Some(clean), fwd)
+            }
+            None => (None, false),
+        }
     };
 
     let Some(clean) = denoised else {
         return Ok(0.0);
     };
 
-    let tx = state
-        .live_bridge
-        .lock()
-        .map_err(|_| "failed to lock live bridge".to_string())?
-        .as_ref()
-        .map(|b| b.audio_tx.clone());
-    if let Some(sender) = tx {
-        let _ = sender.try_send(clean.pcm16_base64);
+    if forward {
+        let tx = state
+            .live_bridge
+            .lock()
+            .map_err(|_| "failed to lock live bridge".to_string())?
+            .as_ref()
+            .map(|b| b.audio_tx.clone());
+        if let Some(sender) = tx {
+            let _ = sender.try_send(clean.pcm16_base64);
+        }
     }
     Ok(clean.vad_probability)
 }

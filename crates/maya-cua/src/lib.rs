@@ -11,6 +11,8 @@ use thiserror::Error;
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CuaAction {
     OpenApp { name: String },
+    FocusWindow { title_contains: String },
+    InspectUiTree,
     Click { x: i32, y: i32 },
     TypeText { text: String },
     PressKey { key: String },
@@ -20,7 +22,8 @@ pub enum CuaAction {
 impl CuaAction {
     pub fn risk(&self) -> ActionRisk {
         match self {
-            CuaAction::OpenApp { .. } => ActionRisk::Low,
+            CuaAction::InspectUiTree => ActionRisk::ReadOnly,
+            CuaAction::OpenApp { .. } | CuaAction::FocusWindow { .. } => ActionRisk::Low,
             CuaAction::Click { .. } | CuaAction::PressKey { .. } => ActionRisk::Low,
             CuaAction::TypeText { .. } => ActionRisk::Consequential,
             CuaAction::RunShell { command } => {
@@ -36,6 +39,8 @@ impl CuaAction {
     pub fn label(&self) -> &'static str {
         match self {
             CuaAction::OpenApp { .. } => "open_app",
+            CuaAction::FocusWindow { .. } => "focus_window",
+            CuaAction::InspectUiTree => "inspect_ui_tree",
             CuaAction::Click { .. } => "click",
             CuaAction::TypeText { .. } => "type_text",
             CuaAction::PressKey { .. } => "press_key",
