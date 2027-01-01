@@ -28,7 +28,8 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, State};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -864,6 +865,31 @@ fn approve_cua_action(
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn set_compact_mode(app: AppHandle, compact: bool) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("main") {
+        let (target_w, target_h) = if compact {
+            (140.0, 140.0)
+        } else {
+            (360.0, 560.0)
+        };
+        let prev_pos = window.outer_position().ok();
+        let prev_size = window.outer_size().ok();
+
+        let _ = window.set_size(LogicalSize::new(target_w, target_h));
+
+        // Keep the bottom-right corner anchored smoothly when expanding/collapsing.
+        if let (Some(pos), Some(old), Ok(new_size)) = (prev_pos, prev_size, window.outer_size()) {
+            let right_edge = pos.x + old.width as i32;
+            let bottom_edge = pos.y + old.height as i32;
+            let next_x = (right_edge - new_size.width as i32).max(0);
+            let next_y = (bottom_edge - new_size.height as i32).max(0);
+            let _ = window.set_position(PhysicalPosition::new(next_x, next_y));
+        }
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     load_env_files();
@@ -911,14 +937,21 @@ pub fn run() {
             preserve_technical_terms: config.language.preserve_technical_terms,
         })
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec!["--background"]),
+        ))
         .setup(|app| {
+            // Enable auto-start on laptop boot so Maya is always ready in the background.
+            let _ = app.autolaunch().enable();
+
             if let Some(window) = app.get_webview_window("main") {
                 if let (Ok(Some(monitor)), Ok(win_size)) =
                     (window.primary_monitor(), window.outer_size())
                 {
                     let screen = monitor.size();
-                    let right_margin = 24u32;
-                    let bottom_margin = 64u32;
+                    let right_margin = 20u32;
+                    let bottom_margin = 56u32;
                     let x = screen
                         .width
                         .saturating_sub(win_size.width + right_margin) as i32;
@@ -937,6 +970,7 @@ pub fn run() {
             get_subsystem_status,
             get_work_insights,
             set_maya_state,
+            set_compact_mode,
             activate_maya_background,
             pause_maya,
             resume_maya,

@@ -32,9 +32,11 @@ let vadTimer: number | null = null;
 let liveUnlisten: (() => void) | null = null;
 const pcmPlayer = new Pcm24kPlayer();
 
+let compactMode = true;
+
 const app = document.querySelector<HTMLDivElement>("#app")!;
 app.innerHTML = `
-  <main class="maya">
+  <main class="maya compact" id="maya-root">
     <header class="topbar" data-tauri-drag-region>
       <div class="brand-group" data-tauri-drag-region>
         <span class="status-dot" id="dot" data-state="idle"></span>
@@ -43,12 +45,13 @@ app.innerHTML = `
       </div>
       <div class="top-actions">
         <button id="stop" class="icon-btn danger" title="Emergency stop (Ctrl+Shift+Esc)" aria-label="Emergency stop">■</button>
-        <button id="hide" class="icon-btn" title="Hide Maya" aria-label="Hide Maya">−</button>
+        <button id="hide" class="icon-btn" title="Shrink to orb" aria-label="Shrink to orb">−</button>
       </div>
     </header>
 
     <section class="avatar-area" data-tauri-drag-region>
-      <wobnimo-mascot id="mascot" character="mochi" state="idle"></wobnimo-mascot>
+      <wobnimo-mascot id="mascot" character="mochi" state="idle" title="Click: ON/OFF · Drag: move · Double-click: open chat"></wobnimo-mascot>
+      <span class="orb-dot" id="orb-dot" data-state="idle" aria-hidden="true"></span>
     </section>
 
     <div class="vad-meter" id="vad-meter" aria-hidden="true">
@@ -95,8 +98,10 @@ app.innerHTML = `
   </main>
 `;
 
+const mayaRoot = document.querySelector<HTMLElement>("#maya-root")!;
 const mascot = document.querySelector("#mascot")!;
 const dot = document.querySelector<HTMLSpanElement>("#dot")!;
+const orbDot = document.querySelector<HTMLSpanElement>("#orb-dot")!;
 const keyBadge = document.querySelector<HTMLSpanElement>("#key-badge")!;
 const statusEl = document.querySelector<HTMLParagraphElement>("#status")!;
 const vadMeter = document.querySelector<HTMLDivElement>("#vad-meter")!;
@@ -118,9 +123,21 @@ const researchBtn = document.querySelector<HTMLButtonElement>("#research-btn")!;
 const clearChatBtn = document.querySelector<HTMLButtonElement>("#clear-chat")!;
 let cuaEnabled = false;
 
+async function setCompactMode(next: boolean) {
+  compactMode = next;
+  mayaRoot.classList.toggle("compact", next);
+  try {
+    await invokeBackend("set_compact_mode", { compact: next });
+  } catch (err) {
+    console.error(err);
+  }
+}
+
 function render(customMessage?: string) {
+  mayaRoot.classList.toggle("compact", compactMode);
   mascot.setAttribute("state", currentState);
   dot.dataset.state = currentState;
+  orbDot.dataset.state = currentState;
   statusEl.textContent =
     customMessage ?? STATUS_COPY[currentState][currentLanguage];
   activateBtn.textContent = backgroundActive ? "Active" : "Activate";
@@ -654,16 +671,20 @@ async function setupTauriWindow() {
   const win = getCurrentWindow();
 
   hideBtn.addEventListener("click", async () => {
-    await win.hide();
+    await setCompactMode(true);
   });
 
   const toggleWindow = async () => {
-    if (await win.isVisible()) {
-      await win.hide();
-    } else {
+    if (compactMode) {
+      await setCompactMode(false);
       await win.show();
       await win.setFocus();
       chatInput.focus();
+    } else if (await win.isVisible()) {
+      await setCompactMode(true);
+    } else {
+      await win.show();
+      await win.setFocus();
     }
   };
 
@@ -698,10 +719,17 @@ mascot.addEventListener("pointerup", (event) => {
   const dx = Math.abs(e.clientX - mascotPointerDown.x);
   const dy = Math.abs(e.clientY - mascotPointerDown.y);
   mascotPointerDown = null;
-  // Short click toggles Maya ON <-> OFF; dragging moves her smoothly.
-  if (dx < 6 && dy < 6) {
+  // Short left-click toggles Maya ON <-> OFF immediately; dragging moves her smoothly.
+  if (e.button === 0 && dx < 6 && dy < 6) {
     void handleActivate();
   }
+});
+mascot.addEventListener("dblclick", () => {
+  void setCompactMode(!compactMode);
+});
+mascot.addEventListener("contextmenu", (event) => {
+  event.preventDefault();
+  void setCompactMode(!compactMode);
 });
 
 activateBtn.addEventListener("click", handleActivate);
