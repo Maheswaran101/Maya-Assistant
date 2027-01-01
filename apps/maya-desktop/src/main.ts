@@ -491,6 +491,19 @@ async function handleActivate() {
       currentState = "working";
       render();
     }
+    const dialogues = [
+      "Naan oru thadava sonna, nooru thadava sonna maadhiri!",
+      "En vazhi, thani vazhi!",
+      "I am waiting!",
+      "Oru katha sollattuma sir?",
+      "Vaazhkkai oru vattam da!",
+      "Chumma adhirudhulla!",
+      "Singam eppovum thaniya thaan varum!",
+    ];
+    const line = dialogues[Math.floor(Math.random() * dialogues.length)];
+    render(`Hi Mahes! "${line}"`);
+    appendMessage("maya", `Hi Mahes! "${line}"`);
+
     // Also start Gemini Live voice immediately on one-click bot activation.
     if (!micActive) {
       await toggleVoiceCapture();

@@ -832,6 +832,27 @@ async fn start_live_voice(app: AppHandle, state: State<'_, AppState>) -> Result<
     .await
     .map_err(|e| e.to_string())?;
 
+    // Immediately greet Mahes aloud with a famous cinema dialogue on activation.
+    const STARTUP_DIALOGUES: &[&str] = &[
+        "Naan oru thadava sonna, nooru thadava sonna maadhiri!",
+        "En vazhi, thani vazhi!",
+        "I am waiting!",
+        "Oru katha sollattuma sir?",
+        "Vaazhkkai oru vattam da!",
+        "Nammala mudiyadha vishayam onnum illa!",
+        "Chumma adhirudhulla!",
+        "Kadavul irukkaan Kumaru!",
+        "Vandha vettuvom, ponadhapatti kavalai illa!",
+        "Singam eppovum thaniya thaan varum!",
+    ];
+    let idx = (now_unix_secs() as usize) % STARTUP_DIALOGUES.len();
+    let dialogue = STARTUP_DIALOGUES[idx];
+    let greet_prompt = format!(
+        "Mahes just turned you ON. Immediately greet him aloud in one energetic line saying: 'Hi Mahes! {dialogue}' and nothing else, then listen."
+    );
+    let greet_json = LiveSessionController::build_text_input_payload(&greet_prompt).to_string();
+    let _ = sink.send(Message::Text(greet_json.into())).await;
+
     let (audio_tx, mut audio_rx) = mpsc::channel::<String>(64);
     let (stop_tx, mut stop_rx) = watch::channel(false);
 
