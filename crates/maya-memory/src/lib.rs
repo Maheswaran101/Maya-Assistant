@@ -1,0 +1,191 @@
+use maya_security::redact_secrets;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::time::Duration;
+use thiserror::Error;
+
+/// The 6 separate long-term memory banks maintained in Hindsight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MemoryCategory {
+    Profile,
+    Projects,
+    Knowledge,
+    Struggles,
+    Research,
+    Insights,
+}
+
+impl MemoryCategory {
+    pub const ALL: [MemoryCategory; 6] = [
+        MemoryCategory::Profile,
+        MemoryCategory::Projects,
+        MemoryCategory::Knowledge,
+        MemoryCategory::Struggles,
+        MemoryCategory::Research,
+        MemoryCategory::Insights,
+    ];
+
+    pub fn bank_id(self) -> &'static str {
+        match self {
+            MemoryCategory::Profile => "maya-profile",
+            MemoryCategory::Projects => "maya-projects",
+            MemoryCategory::Knowledge => "maya-knowledge",
+            MemoryCategory::Struggles => "maya-struggles",
+            MemoryCategory::Research => "maya-research",
+            MemoryCategory::Insights => "maya-insights",
+        }
+    }
+}
+
+/// Memory record stored or recalled from Hindsight.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryRecord {
+    pub category: MemoryCategory,
+    pub content: String,
+    pub source: String,
+}
+
+#[derive(Debug, Error)]
+pub enum MemoryError {
+    #[error("HTTP error communicating with Hindsight: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("Hindsight returned status {status}: {body}")]
+    Api { status: u16, body: String },
+}
+
+/// Async HTTP client for a locally hosted Hindsight memory server (Docker).
+#[derive(Debug, Clone)]
+pub struct HindsightClient {
+    http: reqwest::Client,
+    base_url: String,
+}
+
+impl HindsightClient {
+    pub fn new(base_url: impl Into<String>) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            http,
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+        }
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Checks whether the Hindsight Docker container is running and reachable.
+    pub async fn health_check(&self) -> bool {
+        let url = format!("{}/health", self.base_url);
+        match self.http.get(url).send().await {
+            Ok(resp) => resp.status().is_success(),
+            Err(_) => false,
+        }
+    }
+
+    /// Builds a secret-redacted Hindsight retain payload.
+    pub fn build_retain_payload(record: &MemoryRecord) -> Value {
+        let (safe_content, _) = redact_secrets(&record.content);
+        json!({
+            "items": [{
+                "content": safe_content,
+                "context": record.source,
+                "tags": [record.category.bank_id()]
+            }]
+        })
+    }
+
+    pub async fn retain(&self, record: &MemoryRecord) -> Result<(), MemoryError> {
+        let url = format!(
+            "{}/v1/default/banks/{}/memories",
+            self.base_url,
+            record.category.bank_id()
+        );
+        let body = Self::build_retain_payload(record);
+        let resp = self.http.post(url).json(&body).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let err_body = resp.text().await.unwrap_or_default();
+            return Err(MemoryError::Api {
+                status: status.as_u16(),
+                body: err_body,
+            });
+        }
+        Ok(())
+    }
+
+    pub async fn recall(
+        &self,
+        category: MemoryCategory,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, MemoryError> {
+        let (safe_query, _) = redact_secrets(query);
+        let url = format!(
+            "{}/v1/default/banks/{}/memories/recall",
+            self.base_url,
+            category.bank_id()
+        );
+        let body = json!({
+            "query": safe_query,
+            "max_tokens": limit.clamp(1, 20) * 128
+        });
+        let resp = self.http.post(url).json(&body).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let err_body = resp.text().await.unwrap_or_default();
+            return Err(MemoryError::Api {
+                status: status.as_u16(),
+                body: err_body,
+            });
+        }
+
+        let raw: Value = resp.json().await?;
+        let items = raw
+            .get("results")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .take(limit)
+                    .filter_map(|item| item.get("text").and_then(|t| t.as_str()).map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(items)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn has_all_six_unique_bank_ids() {
+        let ids: Vec<&str> = MemoryCategory::ALL.iter().map(|c| c.bank_id()).collect();
+        assert_eq!(ids.len(), 6);
+        assert!(ids.contains(&"maya-struggles"));
+        assert!(ids.contains(&"maya-research"));
+    }
+
+    #[test]
+    fn retain_payload_redacts_secrets_before_storage() {
+        let secret = "AIzaSyFAKEKEY1234567890ABCDEFGHIJKLMN";
+        let payload = HindsightClient::build_retain_payload(&MemoryRecord {
+            category: MemoryCategory::Projects,
+            content: format!("Using key {secret}"),
+            source: "chat".to_string(),
+        });
+        let text = payload["items"][0]["content"].as_str().unwrap();
+        assert!(!text.contains(secret));
+        assert!(text.contains("[REDACTED_SECRET]"));
+    }
+
+    #[tokio::test]
+    async fn health_check_returns_false_when_server_not_running() {
+        let client = HindsightClient::new("http://127.0.0.1:19999");
+        assert!(!client.health_check().await);
+    }
+}

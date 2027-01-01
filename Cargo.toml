@@ -8,6 +8,10 @@ members = [
     "crates/maya-audio",
     "crates/maya-live-voice",
     "crates/maya-research",
+    "crates/maya-memory",
+    "crates/maya-graph",
+    "crates/maya-observer",
+    "crates/maya-cua",
 ]
 # Tauri desktop crate is excluded from the root workspace so headless Linux/CI
 # environments can run `cargo test` without WebKit2GTK system libraries.

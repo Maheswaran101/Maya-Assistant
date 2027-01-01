@@ -1,0 +1,17 @@
+[package]
+name = "maya-memory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Hindsight long-term memory client with 6 structured categories for Maya Assistant."
+
+[dependencies]
+maya-security = { path = "../maya-security" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

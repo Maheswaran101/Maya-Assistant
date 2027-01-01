@@ -1,13 +1,16 @@
 # Maya Assistant
 
-Your always-on, CPU-friendly personal AI research and work companion.
+Your always-on, CPU-friendly personal AI research and work companion — built for **Mahes**.
 
 - **Primary AI:** Gemini API (text, reasoning, search grounding, tool calling) & Gemini Live (`gemini-live-1` configurable)
 - **Desktop shell:** Rust + Tauri 2 + [Wobnimo](https://github.com/Pouryaak/wobnimo) 3D mascot
 - **Languages:** Automatic **English, Tamil (தமிழ்), and Tanglish** detection & response mode
-- **Memory (Docker):** Hindsight + PostgreSQL 17 (`pgvector`), capped for 16 GB RAM laptops (no GPU needed)
-- **Code & Research Graphs (Phase 4):** Graphify CLI + personal research graph
-- **Computer Control (Phase 6):** Pluggable host-side CUA adapter with Rust permission gate & emergency stop
+- **Memory (Docker):** Hindsight + PostgreSQL 17 (`pgvector`), capped at ~4 GB total RAM for 16 GB Windows 11 (no GPU needed)
+- **Code & Research Graphs:** Graphify CLI wrapper (`graphifyy`) + Personal Research Knowledge Graph
+- **Deep Research:** Fast bounded arXiv + GitHub discovery (6s timeout) with evidence labels
+- **Work Observer:** Privacy-safe approved-folder event analysis (no screenshots or keystroke logging)
+- **Security & Guardrails:** Secret redaction, sensitive-path blocking (Windows & Unix), dangerous-command blocking, SSRF protection, and `Ctrl+Shift+Esc` emergency stop
+- **Computer Control:** Pluggable `CuaDriver` trait + `GuardedCuaExecutor` (disabled by default until authorized)
 
 ## Repository layout
 
@@ -15,27 +18,27 @@ Your always-on, CPU-friendly personal AI research and work companion.
 apps/maya-desktop/      Tauri 2 + Wobnimo floating desktop companion
 crates/
   maya-core/            State machine, TOML config loader, runtime snapshot
-  maya-security/        Permission gate, approved-folder checks, emergency stop
+  maya-security/        Permission gate, guardrails, redaction, SSRF & emergency stop
   maya-language/        English / Tamil / Tanglish detection & prompt rules
+  maya-gemini/          Gemini API client (chat, function calling, Search grounding)
+  maya-audio/           CPU-friendly VAD, adaptive noise suppressor, PCM16 helpers
+  maya-live-voice/      Gemini Live WebSocket protocol & barge-in controller
+  maya-research/        Fast bounded arXiv + GitHub research engine
+  maya-memory/          Hindsight REST client (6 memory banks, secret redaction)
+  maya-graph/           Graphify CLI wrapper + Personal Research Knowledge Graph
+  maya-observer/        Approved-project work observer & recurring-error insights
+  maya-cua/             Pluggable host CUA driver trait & guarded executor
 config/maya.toml        Runtime configuration (models, hotkey, privacy defaults)
 services/
   docker-compose.yml    Hindsight + PostgreSQL 17 (pgvector)
 docs/windows-setup.md   Windows 11 PowerShell setup guide
 ```
 
-## Phase 1 status
-
-Implemented and ready to run:
-- Rust workspace with `maya-core`, `maya-security`, and `maya-language` (with unit tests)
-- Tauri 2 + Wobnimo (`<wobnimo-mascot>`) floating always-on-top desktop shell
-- One-click **Activate**, **Pause/Resume**, **EN · தமிழ் · Tanglish** mode cycle, `Ctrl+Space` toggle (`Ctrl+Shift+Space` fallback), and `Ctrl+Shift+Escape` emergency stop
-- Configurable `config/maya.toml`, `.env.example`, and CPU-friendly `services/docker-compose.yml`
-
-## Quick verification (Linux / macOS / Windows)
+## Quick verification
 
 ```bash
-# 1. Run Rust unit tests for core crates
-cargo test
+# 1. Run all Rust unit tests across the 11 crates
+cargo test --workspace
 
 # 2. Build the Wobnimo desktop frontend
 cd apps/maya-desktop
@@ -46,13 +49,4 @@ npm run build
 docker compose -f ../../services/docker-compose.yml config
 ```
 
-For full Windows 11 launch instructions (`npm run tauri dev`), see [docs/windows-setup.md](docs/windows-setup.md).
-
-## Roadmap
-
-1. **Phase 1 (done):** Core crates, Tauri 2 + Wobnimo floating orb, shortcuts, config, Docker Compose
-2. **Phase 2:** `maya-gemini` client (streaming chat, function calling, Search grounding)
-3. **Phase 3:** `maya-audio` + `maya-live-voice` (Gemini Live, CPU noise suppression/VAD, barge-in)
-4. **Phase 4:** `maya-memory` (Hindsight) + `maya-graph` (Graphify + research graph)
-5. **Phase 5:** `maya-research` + `maya-observer` (arXiv/HF/GitHub, approved folder watcher, briefings)
-6. **Phase 6:** `maya-cua` host driver integration + full control-room dashboard
+For Windows 11 launch instructions (`npm run tauri dev` and `docker compose up -d`), see [docs/windows-setup.md](docs/windows-setup.md).

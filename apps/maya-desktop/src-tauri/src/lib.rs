@@ -3,7 +3,11 @@ use maya_gemini::{
     ChatMessage, FunctionCall, GeminiClient, GeminiStatus, GenerateOptions, GroundingSource,
 };
 use maya_language::{resolve_language, system_instruction, LanguageMode};
+use maya_cua::{DryRunCuaDriver, GuardedCuaExecutor};
+use maya_graph::{GraphifyCli, ResearchGraph};
 use maya_live_voice::{LiveSessionConfig, LiveSessionController, GEMINI_LIVE_WS_BASE};
+use maya_memory::HindsightClient;
+use maya_observer::{WorkInsight, WorkObserver};
 use maya_research::{format_briefing_context, ResearchBriefing, ResearchEngine};
 use maya_security::{
     detect_dangerous_command, sanitize_user_input, SecurityPolicy, MAX_INPUT_CHARS,
@@ -17,9 +21,14 @@ use tauri::State;
 pub struct AppState {
     pub runtime: Mutex<RuntimeSnapshot>,
     pub history: Mutex<Vec<ChatMessage>>,
+    pub graph: Mutex<ResearchGraph>,
+    pub observer: Mutex<WorkObserver>,
     pub security: SecurityPolicy,
     pub gemini: GeminiClient,
     pub research: ResearchEngine,
+    pub memory: HindsightClient,
+    pub graphify: GraphifyCli,
+    pub cua: GuardedCuaExecutor<DryRunCuaDriver>,
     pub live_model: String,
     pub preserve_technical_terms: bool,
 }
@@ -337,6 +346,43 @@ async fn run_deep_research(
     })
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct SubsystemStatus {
+    pub hindsight_reachable: bool,
+    pub hindsight_url: String,
+    pub graphify_installed: bool,
+    pub research_graph_nodes: usize,
+    pub observed_events: usize,
+    pub cua_driver: String,
+    pub cua_enabled: bool,
+}
+
+#[tauri::command]
+async fn get_subsystem_status(state: State<'_, AppState>) -> Result<SubsystemStatus, String> {
+    let hindsight_reachable = state.memory.health_check().await;
+    let research_graph_nodes = state.graph.lock().map(|g| g.node_count()).unwrap_or(0);
+    let observed_events = state.observer.lock().map(|o| o.event_count()).unwrap_or(0);
+
+    Ok(SubsystemStatus {
+        hindsight_reachable,
+        hindsight_url: state.memory.base_url().to_string(),
+        graphify_installed: state.graphify.is_installed(),
+        research_graph_nodes,
+        observed_events,
+        cua_driver: state.cua.driver_name().to_string(),
+        cua_enabled: state.security.cua_enabled,
+    })
+}
+
+#[tauri::command]
+fn get_work_insights(state: State<'_, AppState>) -> Result<Vec<WorkInsight>, String> {
+    let obs = state
+        .observer
+        .lock()
+        .map_err(|_| "failed to lock work observer".to_string())?;
+    Ok(obs.analyze_insights(2))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     load_env_files();
@@ -354,14 +400,23 @@ pub fn run() {
     );
     let runtime = RuntimeSnapshot::from_config(&config);
     let gemini = GeminiClient::from_env(config.gemini.text_model, config.gemini.api_key_env);
+    let memory = HindsightClient::new(config.memory.hindsight_url);
+    let graphify = GraphifyCli::new(
+        std::env::var("GRAPHIFY_BIN").unwrap_or_else(|_| "graphify".to_string()),
+    );
 
     tauri::Builder::default()
         .manage(AppState {
             runtime: Mutex::new(runtime),
             history: Mutex::new(Vec::new()),
+            graph: Mutex::new(ResearchGraph::new()),
+            observer: Mutex::new(WorkObserver::new()),
             security,
             gemini,
             research: ResearchEngine::default(),
+            memory,
+            graphify,
+            cua: GuardedCuaExecutor::new(DryRunCuaDriver),
             live_model: config.gemini.live_model,
             preserve_technical_terms: config.language.preserve_technical_terms,
         })
@@ -370,6 +425,8 @@ pub fn run() {
             get_runtime_snapshot,
             get_gemini_status,
             get_live_voice_info,
+            get_subsystem_status,
+            get_work_insights,
             set_maya_state,
             activate_maya_background,
             pause_maya,
