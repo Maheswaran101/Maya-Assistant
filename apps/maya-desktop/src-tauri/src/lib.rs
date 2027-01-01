@@ -102,14 +102,24 @@ pub struct SubsystemStatus {
 }
 
 fn load_env_files() {
-    for candidate in [
-        ".env",
-        "../.env",
-        "../../.env",
-        "../../../.env",
-        "../../../../.env",
-    ] {
-        let path = PathBuf::from(candidate);
+    let mut candidates: Vec<PathBuf> = vec![
+        PathBuf::from(".env"),
+        PathBuf::from("../.env"),
+        PathBuf::from("../../.env"),
+        PathBuf::from("../../../.env"),
+        PathBuf::from("../../../../.env"),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(".env"));
+        }
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        candidates.push(PathBuf::from(appdata).join("Maya").join(".env"));
+    }
+    candidates.push(PathBuf::from(r"C:\Maya-Assistant\.env"));
+
+    for path in candidates {
         if path.exists() {
             let _ = dotenvy::from_path(path);
             return;
@@ -118,14 +128,29 @@ fn load_env_files() {
 }
 
 fn load_maya_config() -> MayaConfig {
-    for candidate in [
-        "config/maya.toml",
-        "../config/maya.toml",
-        "../../config/maya.toml",
-        "../../../config/maya.toml",
-        "../../../../config/maya.toml",
-    ] {
-        let path = PathBuf::from(candidate);
+    let mut candidates: Vec<PathBuf> = vec![
+        PathBuf::from("config/maya.toml"),
+        PathBuf::from("../config/maya.toml"),
+        PathBuf::from("../../config/maya.toml"),
+        PathBuf::from("../../../config/maya.toml"),
+        PathBuf::from("../../../../config/maya.toml"),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("config").join("maya.toml"));
+        }
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        candidates.push(
+            PathBuf::from(appdata)
+                .join("Maya")
+                .join("config")
+                .join("maya.toml"),
+        );
+    }
+    candidates.push(PathBuf::from(r"C:\Maya-Assistant\config\maya.toml"));
+
+    for path in candidates {
         if path.exists() {
             return MayaConfig::load_or_default(path);
         }
