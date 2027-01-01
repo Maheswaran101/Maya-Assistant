@@ -702,6 +702,12 @@ async function setupTauriWindow() {
   }
 
   try {
+    await register("Ctrl+Alt+Space", toggleWindow);
+  } catch (err) {
+    console.warn("Could not register Ctrl+Alt+Space shortcut:", err);
+  }
+
+  try {
     await register("Ctrl+Shift+Escape", handleEmergencyStop);
   } catch (err) {
     console.warn("Could not register emergency stop shortcut:", err);

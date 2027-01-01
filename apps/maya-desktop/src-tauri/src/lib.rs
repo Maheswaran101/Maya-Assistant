@@ -871,7 +871,7 @@ fn set_compact_mode(app: AppHandle, compact: bool) -> Result<(), String> {
         let (target_w, target_h) = if compact {
             (140.0, 140.0)
         } else {
-            (360.0, 560.0)
+            (300.0, 280.0)
         };
         let prev_pos = window.outer_position().ok();
         let prev_size = window.outer_size().ok();
