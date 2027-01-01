@@ -101,7 +101,13 @@ pub struct SubsystemStatus {
 }
 
 fn load_env_files() {
-    for candidate in [".env", "../.env", "../../.env"] {
+    for candidate in [
+        ".env",
+        "../.env",
+        "../../.env",
+        "../../../.env",
+        "../../../../.env",
+    ] {
         let path = PathBuf::from(candidate);
         if path.exists() {
             let _ = dotenvy::from_path(path);
@@ -115,6 +121,8 @@ fn load_maya_config() -> MayaConfig {
         "config/maya.toml",
         "../config/maya.toml",
         "../../config/maya.toml",
+        "../../../config/maya.toml",
+        "../../../../config/maya.toml",
     ] {
         let path = PathBuf::from(candidate);
         if path.exists() {
