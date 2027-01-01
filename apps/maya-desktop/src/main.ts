@@ -469,6 +469,7 @@ async function toggleVoiceCapture() {
 
 async function handleActivate() {
   if (backgroundActive) {
+    stopVoiceCapture();
     currentState = "idle";
     backgroundActive = false;
     paused = false;
@@ -488,12 +489,14 @@ async function handleActivate() {
     if (snap) {
       applySnapshot(snap);
     } else {
-      setTimeout(() => {
-        backgroundActive = true;
-        paused = false;
-        currentState = "working";
-        render();
-      }, 350);
+      backgroundActive = true;
+      paused = false;
+      currentState = "working";
+      render();
+    }
+    // Also start Gemini Live voice immediately on one-click bot activation.
+    if (!micActive) {
+      await toggleVoiceCapture();
     }
   } catch (err) {
     console.error(err);
