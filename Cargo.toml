@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/maya-core",
+    "crates/maya-security",
+    "crates/maya-language",
+]
+# Tauri desktop crate is excluded from the root workspace so headless Linux/CI
+# environments can run `cargo test` without WebKit2GTK system libraries.
+# Build the desktop app with `npm run tauri dev` inside `apps/maya-desktop`.
+exclude = [
+    "apps/maya-desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Maheswaran101"]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+thiserror = "2"

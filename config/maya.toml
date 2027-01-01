@@ -1,0 +1,52 @@
+[app]
+name = "Maya"
+mascot = "mochi"
+global_shortcut = "Ctrl+Space"
+fallback_shortcut = "Ctrl+Shift+Space"
+emergency_stop_shortcut = "Ctrl+Shift+Escape"
+
+[gemini]
+# Model IDs stay configurable so you can upgrade without touching Rust code.
+text_model = "gemini-2.5-flash"
+live_model = "gemini-live-1"
+api_key_env = "GEMINI_API_KEY"
+
+[language]
+# "auto" | "english" | "tamil" | "tanglish"
+mode = "auto"
+preserve_technical_terms = true
+
+[memory]
+hindsight_url = "http://localhost:8888"
+categories = [
+  "profile",
+  "projects",
+  "knowledge",
+  "struggles",
+  "research",
+  "insights",
+]
+
+[observer]
+# Explicitly opt-in: add only project folders Maya is allowed to observe.
+enabled = false
+approved_folders = []
+allow_continuous_screenshots = false
+allow_keystroke_logging = false
+
+[research]
+enabled = true
+interval_minutes = 180
+topics = [
+  "AI/ML",
+  "LLMs",
+  "AI Agents",
+  "Deep Learning",
+  "Computer Vision",
+  "NLP",
+  "MLOps",
+]
+
+[security]
+require_approval_for_consequential_actions = true
+cua_enabled_by_default = false

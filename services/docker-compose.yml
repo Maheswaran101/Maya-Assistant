@@ -1,0 +1,52 @@
+# Maya Assistant — Local Docker Services (CPU-first, no GPU required)
+# Sized conservatively for a 16 GB RAM Windows 11 laptop (WSL2 backend).
+# Usage:
+#   cp ../.env.example ../.env   # set POSTGRES_PASSWORD and GEMINI_API_KEY
+#   docker compose --env-file ../.env up -d
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    container_name: maya-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-maya}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_local_only}
+      POSTGRES_DB: ${POSTGRES_DB:-hindsight}
+    ports:
+      - "127.0.0.1:${HINDSIGHT_DB_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-maya} -d ${POSTGRES_DB:-hindsight}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 1536M
+          cpus: "1.5"
+
+  hindsight:
+    image: ghcr.io/vectorize-io/hindsight:latest
+    container_name: maya-hindsight
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      HINDSIGHT_API_DATABASE_URL: postgresql://${POSTGRES_USER:-maya}:${POSTGRES_PASSWORD:-change_me_local_only}@postgres:5432/${POSTGRES_DB:-hindsight}
+      HINDSIGHT_API_LLM_PROVIDER: gemini
+      HINDSIGHT_API_LLM_API_KEY: ${GEMINI_API_KEY:-}
+      HINDSIGHT_API_LLM_MODEL: ${MAYA_GEMINI_TEXT_MODEL:-gemini-2.5-flash}
+    ports:
+      - "127.0.0.1:8888:8888"
+    deploy:
+      resources:
+        limits:
+          memory: 2560M
+          cpus: "2.0"
+
+volumes:
+  postgres_data:

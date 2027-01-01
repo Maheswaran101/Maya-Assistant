@@ -1,0 +1,10 @@
+[package]
+name = "maya-security"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Permission gate, approved folder checks, and CUA emergency stop for Maya Assistant."
+
+[dependencies]
+serde.workspace = true
