@@ -227,7 +227,7 @@ fn default_stop_shortcut() -> String {
     "Ctrl+Shift+Escape".to_string()
 }
 fn default_text_model() -> String {
-    "gemini-2.5-flash".to_string()
+    "gemini-3.5-flash-lite".to_string()
 }
 fn default_live_model() -> String {
     "gemini-live-1".to_string()
