@@ -285,8 +285,18 @@ $sb = New-Object System.Text.StringBuilder 256
 [Win]::GetWindowText($h, $sb, 256) | Out-Null
 $sb.ToString()
 "#;
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let out = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                script,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .ok()?;
         if !out.status.success() {
@@ -377,7 +387,7 @@ fn activate_maya_background(state: State<'_, AppState>) -> Result<RuntimeSnapsho
                     }
                 }
                 _ = window_tick.tick() => {
-                    if let Some(title) = read_active_window_title() {
+                    if let Ok(Some(title)) = tokio::task::spawn_blocking(read_active_window_title).await {
                         if title != last_window_title {
                             last_window_title = title.clone();
                             queue_local_memory(

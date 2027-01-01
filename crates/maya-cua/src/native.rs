@@ -1,6 +1,12 @@
 use crate::{CuaAction, CuaDriver, CuaError, CuaResult};
 use std::process::Command;
 
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// Host-native CUA driver designed for Maya on Windows 11 (no extra Docker RAM or second LLM).
 /// Runs only after `GuardedCuaExecutor` enforces `SecurityPolicy` and user approval.
 #[derive(Debug, Default)]
@@ -29,7 +35,10 @@ impl NativeCuaDriver {
             return Err(CuaError::Denied("App name cannot be empty".to_string()));
         }
         // Prevent command chaining characters in app names.
-        if clean.chars().any(|c| matches!(c, '&' | '|' | ';' | '`' | '$' | '\n' | '\r')) {
+        if clean
+            .chars()
+            .any(|c| matches!(c, '&' | '|' | ';' | '`' | '$' | '\n' | '\r' | '"'))
+        {
             return Err(CuaError::Denied(format!(
                 "Unsafe characters in app name: '{clean}'"
             )));
@@ -37,10 +46,43 @@ impl NativeCuaDriver {
         Ok(clean.to_string())
     }
 
+    /// Maps common spoken/natural app names to fast Windows targets or URLs.
+    fn resolve_app_target(raw: &str) -> String {
+        let key = raw.trim().to_ascii_lowercase();
+        match key.as_str() {
+            "chrome" | "google chrome" => "chrome".to_string(),
+            "brave" | "brave browser" => "brave".to_string(),
+            "edge" | "microsoft edge" | "msedge" => "msedge".to_string(),
+            "vscode" | "vs code" | "visual studio code" | "code" => "code".to_string(),
+            "notepad" => "notepad".to_string(),
+            "calc" | "calculator" => "calc".to_string(),
+            "explorer" | "file explorer" | "files" => "explorer".to_string(),
+            "settings" | "windows settings" => "ms-settings:".to_string(),
+            "task manager" | "taskmgr" => "taskmgr".to_string(),
+            "paint" | "mspaint" => "mspaint".to_string(),
+            "terminal" | "windows terminal" => "wt".to_string(),
+            "cmd" | "command prompt" => "cmd".to_string(),
+            "youtube" => "https://www.youtube.com".to_string(),
+            "gmail" | "mail" => "https://mail.google.com".to_string(),
+            "github" => "https://github.com".to_string(),
+            "whatsapp" => "whatsapp:".to_string(),
+            "spotify" => "spotify:".to_string(),
+            _ => raw.trim().to_string(),
+        }
+    }
+
     #[cfg(target_os = "windows")]
     fn run_powershell(script: &str) -> Result<CuaResult, CuaError> {
         let output = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                script,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|e| CuaError::Driver(format!("Failed to run PowerShell: {e}")))?;
 
@@ -117,21 +159,29 @@ $items | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName): $($_.Curr
             }
             CuaAction::OpenApp { name } => {
                 let app = Self::validate_app_name(name)?;
+                let target = Self::resolve_app_target(&app);
                 #[cfg(target_os = "windows")]
                 {
-                    let escaped = app.replace('\'', "''");
-                    return Self::run_powershell(&format!("Start-Process -FilePath '{escaped}'"));
+                    Command::new("cmd")
+                        .args(["/C", "start", "", &target])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn()
+                        .map_err(|e| CuaError::Driver(format!("Failed to open '{target}': {e}")))?;
+                    return Ok(CuaResult {
+                        success: true,
+                        message: format!("Opened '{target}'"),
+                    });
                 }
                 #[cfg(not(target_os = "windows"))]
                 {
                     let status = Command::new("xdg-open")
-                        .arg(&app)
+                        .arg(&target)
                         .spawn()
-                        .map_err(|e| CuaError::Driver(format!("Failed to open '{app}': {e}")))?;
+                        .map_err(|e| CuaError::Driver(format!("Failed to open '{target}': {e}")))?;
                     let _ = status;
                     Ok(CuaResult {
                         success: true,
-                        message: format!("Requested launch of '{app}'"),
+                        message: format!("Requested launch of '{target}'"),
                     })
                 }
             }
@@ -139,6 +189,7 @@ $items | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName): $($_.Curr
                 #[cfg(target_os = "windows")]
                 let output = Command::new("cmd")
                     .args(["/C", command])
+                    .creation_flags(CREATE_NO_WINDOW)
                     .output()
                     .map_err(|e| CuaError::Driver(format!("Failed to run command: {e}")))?;
 
@@ -228,6 +279,14 @@ mod tests {
         assert!(NativeCuaDriver::validate_app_name("notepad").is_ok());
         assert!(NativeCuaDriver::validate_app_name("notepad && calc").is_err());
         assert!(NativeCuaDriver::validate_app_name("app; rm -rf /").is_err());
+    }
+
+    #[test]
+    fn resolves_common_app_aliases() {
+        assert_eq!(NativeCuaDriver::resolve_app_target("VS Code"), "code");
+        assert_eq!(NativeCuaDriver::resolve_app_target("YouTube"), "https://www.youtube.com");
+        assert_eq!(NativeCuaDriver::resolve_app_target("settings"), "ms-settings:");
+        assert_eq!(NativeCuaDriver::resolve_app_target("brave"), "brave");
     }
 
     #[test]
