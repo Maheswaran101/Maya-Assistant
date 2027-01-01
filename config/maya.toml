@@ -17,7 +17,7 @@ mode = "auto"
 preserve_technical_terms = true
 
 [memory]
-hindsight_url = "http://localhost:8888"
+hindsight_url = "http://localhost:18888"
 categories = [
   "profile",
   "projects",

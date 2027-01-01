@@ -335,7 +335,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_check_returns_false_when_server_not_running() {
-        let client = HindsightClient::new("http://127.0.0.1:19999");
+        let client = HindsightClient::new("http://127.0.0.1:29999");
         assert!(!client.health_check().await);
         assert!(client.recall_context_block("maya", 2).await.is_empty());
     }

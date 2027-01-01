@@ -907,7 +907,11 @@ pub fn run() {
     );
     let runtime = RuntimeSnapshot::from_config(&config);
     let gemini = GeminiClient::from_env(config.gemini.text_model, config.gemini.api_key_env);
-    let memory = HindsightClient::new(config.memory.hindsight_url);
+    let hindsight_url = std::env::var("HINDSIGHT_API_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or(config.memory.hindsight_url);
+    let memory = HindsightClient::new(hindsight_url);
     let graphify = GraphifyCli::new(
         std::env::var("GRAPHIFY_BIN").unwrap_or_else(|_| "graphify".to_string()),
     );

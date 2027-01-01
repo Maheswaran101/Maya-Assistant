@@ -1,20 +1,23 @@
 # Maya Assistant — Local Docker Services (CPU-first, no GPU required)
 # Sized conservatively for a 16 GB RAM Windows 11 laptop (WSL2 backend).
+# All host ports are overridable in `.env` to avoid conflicts.
 # Usage:
-#   cp ../.env.example ../.env   # set POSTGRES_PASSWORD and GEMINI_API_KEY
-#   docker compose --env-file ../.env up -d
+#   copy .env.example .env   # set POSTGRES_PASSWORD and GEMINI_API_KEY
+#   docker compose -f services/docker-compose.yml --env-file .env up -d
+
+name: maya-assistant
 
 services:
   postgres:
     image: pgvector/pgvector:pg17
-    container_name: maya-postgres
+    container_name: maya-assistant-postgres
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-maya}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_local_only}
       POSTGRES_DB: ${POSTGRES_DB:-hindsight}
     ports:
-      - "127.0.0.1:${HINDSIGHT_DB_PORT:-5432}:5432"
+      - "127.0.0.1:${HINDSIGHT_DB_PORT:-5442}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -30,7 +33,7 @@ services:
 
   hindsight:
     image: ghcr.io/vectorize-io/hindsight:latest
-    container_name: maya-hindsight
+    container_name: maya-assistant-hindsight
     restart: unless-stopped
     depends_on:
       postgres:
@@ -41,8 +44,8 @@ services:
       HINDSIGHT_API_LLM_API_KEY: ${GEMINI_API_KEY:-}
       HINDSIGHT_API_LLM_MODEL: ${MAYA_GEMINI_TEXT_MODEL:-gemini-3.5-flash-lite}
     ports:
-      - "127.0.0.1:8888:8888"
-      - "127.0.0.1:9999:9999"
+      - "127.0.0.1:${HINDSIGHT_API_PORT:-18888}:8888"
+      - "127.0.0.1:${HINDSIGHT_UI_PORT:-19999}:9999"
     deploy:
       resources:
         limits:
@@ -52,8 +55,8 @@ services:
   graphify:
     build:
       context: ./graphify
-    image: maya-graphify:local
-    container_name: maya-graphify
+    image: maya-assistant-graphify:local
+    container_name: maya-assistant-graphify
     restart: unless-stopped
     working_dir: /workspace
     volumes:

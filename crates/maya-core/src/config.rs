@@ -214,7 +214,7 @@ fn default_language_mode() -> String {
     "auto".to_string()
 }
 fn default_hindsight_url() -> String {
-    "http://localhost:8888".to_string()
+    "http://localhost:18888".to_string()
 }
 fn default_memory_categories() -> Vec<String> {
     vec![
@@ -280,6 +280,6 @@ live_model = "gemini-live-1"
         assert_eq!(cfg.app.mascot, "volt");
         assert_eq!(cfg.app.global_shortcut, "Ctrl+Shift+Space");
         assert_eq!(cfg.app.name, "Maya");
-        assert_eq!(cfg.memory.hindsight_url, "http://localhost:8888");
+        assert_eq!(cfg.memory.hindsight_url, "http://localhost:18888");
     }
 }
