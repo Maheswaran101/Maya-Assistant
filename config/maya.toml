@@ -49,4 +49,4 @@ topics = [
 
 [security]
 require_approval_for_consequential_actions = true
-cua_enabled_by_default = false
+cua_enabled_by_default = true

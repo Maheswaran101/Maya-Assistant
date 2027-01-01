@@ -51,7 +51,6 @@ app.innerHTML = `
 
     <section class="avatar-area" data-tauri-drag-region>
       <wobnimo-mascot id="mascot" character="mochi" state="idle" title="Click: ON/OFF · Drag: move · Double-click: open chat"></wobnimo-mascot>
-      <span class="orb-dot" id="orb-dot" data-state="idle" aria-hidden="true"></span>
     </section>
 
     <div class="vad-meter" id="vad-meter" aria-hidden="true">
@@ -101,7 +100,6 @@ app.innerHTML = `
 const mayaRoot = document.querySelector<HTMLElement>("#maya-root")!;
 const mascot = document.querySelector("#mascot")!;
 const dot = document.querySelector<HTMLSpanElement>("#dot")!;
-const orbDot = document.querySelector<HTMLSpanElement>("#orb-dot")!;
 const keyBadge = document.querySelector<HTMLSpanElement>("#key-badge")!;
 const statusEl = document.querySelector<HTMLParagraphElement>("#status")!;
 const vadMeter = document.querySelector<HTMLDivElement>("#vad-meter")!;
@@ -121,7 +119,7 @@ const searchToggle = document.querySelector<HTMLButtonElement>("#search-toggle")
 const cuaToggle = document.querySelector<HTMLButtonElement>("#cua-toggle")!;
 const researchBtn = document.querySelector<HTMLButtonElement>("#research-btn")!;
 const clearChatBtn = document.querySelector<HTMLButtonElement>("#clear-chat")!;
-let cuaEnabled = false;
+let cuaEnabled = true;
 
 async function setCompactMode(next: boolean) {
   compactMode = next;
@@ -137,7 +135,6 @@ function render(customMessage?: string) {
   mayaRoot.classList.toggle("compact", compactMode);
   mascot.setAttribute("state", currentState);
   dot.dataset.state = currentState;
-  orbDot.dataset.state = currentState;
   statusEl.textContent =
     customMessage ?? STATUS_COPY[currentState][currentLanguage];
   activateBtn.textContent = backgroundActive ? "Active" : "Activate";
@@ -664,7 +661,11 @@ async function setupTauriWindow() {
 
   try {
     applySnapshot(await invokeBackend<RuntimeSnapshot>("get_runtime_snapshot"));
-    applyGeminiStatus(await invokeBackend<GeminiStatus>("get_gemini_status"));
+    const gemStatus = await invokeBackend<GeminiStatus>("get_gemini_status");
+    applyGeminiStatus(gemStatus);
+    if (gemStatus?.api_key_configured) {
+      await handleActivate();
+    }
   } catch (err) {
     console.error("Failed to load Maya status:", err);
   }
