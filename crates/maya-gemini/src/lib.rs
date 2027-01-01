@@ -72,6 +72,11 @@ impl GeminiClient {
         self.api_key.is_some()
     }
 
+    /// Returns the API key strictly for Rust backend callers (never expose to frontend IPC).
+    pub fn api_key(&self) -> Option<&str> {
+        self.api_key.as_deref()
+    }
+
     pub fn status(&self, live_model: impl Into<String>) -> GeminiStatus {
         GeminiStatus {
             api_key_configured: self.has_api_key(),

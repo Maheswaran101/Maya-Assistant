@@ -1,5 +1,6 @@
 import "./style.css";
 import "wobnimo/element";
+import { Pcm24kPlayer, downsampleToPcm16Base64 } from "./liveAudio";
 import {
   LANGUAGE_LABELS,
   STATUS_COPY,
@@ -26,7 +27,10 @@ let sending = false;
 let micActive = false;
 let micStream: MediaStream | null = null;
 let audioCtx: AudioContext | null = null;
+let processorNode: ScriptProcessorNode | null = null;
 let vadTimer: number | null = null;
+let liveUnlisten: (() => void) | null = null;
+const pcmPlayer = new Pcm24kPlayer();
 
 const app = document.querySelector<HTMLDivElement>("#app")!;
 app.innerHTML = `
@@ -210,6 +214,11 @@ function stopVoiceCapture() {
     window.clearInterval(vadTimer);
     vadTimer = null;
   }
+  if (processorNode) {
+    processorNode.disconnect();
+    processorNode.onaudioprocess = null;
+    processorNode = null;
+  }
   if (micStream) {
     for (const track of micStream.getTracks()) {
       track.stop();
@@ -220,8 +229,16 @@ function stopVoiceCapture() {
     void audioCtx.close();
     audioCtx = null;
   }
+  if (liveUnlisten) {
+    liveUnlisten();
+    liveUnlisten = null;
+  }
+  pcmPlayer.close();
   micActive = false;
   vadFill.style.width = "0%";
+  if (isTauri) {
+    void invokeBackend("stop_live_voice").catch(() => {});
+  }
 }
 
 async function toggleVoiceCapture() {
@@ -233,6 +250,42 @@ async function toggleVoiceCapture() {
   }
 
   try {
+    if (isTauri) {
+      const { listen } = await import("@tauri-apps/api/event");
+      liveUnlisten = await listen<{
+        kind: string;
+        data?: string;
+        text?: string;
+        time_left?: string | null;
+      }>("maya://live-event", (event) => {
+        const payload = event.payload;
+        if (payload.kind === "audio_base64" && payload.data) {
+          currentState = "speaking";
+          render();
+          pcmPlayer.playBase64(payload.data);
+        } else if (payload.kind === "interrupted") {
+          pcmPlayer.flush();
+          currentState = "listening";
+          render("Interrupted — listening...");
+        } else if (payload.kind === "output_transcript" && payload.text) {
+          appendMessage("maya", payload.text, "Live");
+        } else if (payload.kind === "input_transcript" && payload.text) {
+          appendMessage("user", payload.text, "Voice");
+        } else if (payload.kind === "turn_complete") {
+          if (micActive && !paused) {
+            currentState = "listening";
+            render();
+          }
+        } else if (payload.kind === "go_away") {
+          stopVoiceCapture();
+          currentState = "error";
+          render("Live voice disconnected — click Voice to reconnect");
+        }
+      });
+
+      await invokeBackend("start_live_voice");
+    }
+
     // Hardware/browser noise cancellation + echo cancellation + AGC (CPU-friendly).
     micStream = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -247,6 +300,19 @@ async function toggleVoiceCapture() {
     const analyser = audioCtx.createAnalyser();
     analyser.fftSize = 512;
     source.connect(analyser);
+
+    if (isTauri) {
+      processorNode = audioCtx.createScriptProcessor(2048, 1, 1);
+      const sampleRate = audioCtx.sampleRate;
+      processorNode.onaudioprocess = (evt) => {
+        if (!micActive || paused) return;
+        const input = evt.inputBuffer.getChannelData(0);
+        const b64 = downsampleToPcm16Base64(input, sampleRate, 16000);
+        void invokeBackend("send_live_audio", { pcm16Base64: b64 }).catch(() => {});
+      };
+      source.connect(processorNode);
+      processorNode.connect(audioCtx.destination);
+    }
 
     const data = new Float32Array(analyser.fftSize);
     micActive = true;
@@ -263,7 +329,7 @@ async function toggleVoiceCapture() {
       const pct = Math.min(100, Math.round(rms * 420));
       vadFill.style.width = `${pct}%`;
 
-      if (!sending && !paused) {
+      if (!sending && !paused && currentState !== "speaking") {
         const next: MayaState = rms >= 0.025 ? "listening" : backgroundActive ? "working" : "idle";
         if (currentState !== next) {
           currentState = next;
@@ -274,8 +340,8 @@ async function toggleVoiceCapture() {
   } catch (err) {
     stopVoiceCapture();
     currentState = "error";
-    render("Mic permission denied");
-    appendMessage("error", `Microphone unavailable: ${String(err)}`);
+    render("Live voice unavailable");
+    appendMessage("error", `Voice error: ${String(err)}`);
   }
 }
 

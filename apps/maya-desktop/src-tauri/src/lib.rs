@@ -1,11 +1,15 @@
+use futures_util::{SinkExt, StreamExt};
 use maya_core::{MayaConfig, MayaState, RuntimeSnapshot};
 use maya_cua::{DryRunCuaDriver, GuardedCuaExecutor};
 use maya_gemini::{
     ChatMessage, FunctionCall, GeminiClient, GeminiStatus, GenerateOptions, GroundingSource,
 };
 use maya_graph::{GraphifyCli, ResearchGraph};
-use maya_language::{resolve_language, system_instruction, LanguageMode};
-use maya_live_voice::{LiveSessionConfig, LiveSessionController, GEMINI_LIVE_WS_BASE};
+use maya_language::{resolve_language, system_instruction, Language, LanguageMode};
+use maya_live_voice::{
+    connect_live_session, LiveServerEvent, LiveSessionConfig, LiveSessionController,
+    GEMINI_LIVE_WS_BASE,
+};
 use maya_memory::{
     classify_memory_category, should_retain_conversation, HindsightClient, MemoryCategory,
     MemoryRecord,
@@ -17,15 +21,22 @@ use maya_security::{
     detect_dangerous_command, sanitize_user_input, SecurityPolicy, MAX_INPUT_CHARS,
 };
 use serde::Serialize;
+use serde_json::Value;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::{Manager, PhysicalPosition, State};
-use tokio::sync::mpsc;
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State};
+use tokio::sync::{mpsc, watch};
+use tokio_tungstenite::tungstenite::Message;
 
 const GRAPH_DATA_FILE: &str = "data/research_graph.json";
 const OBSERVER_DATA_FILE: &str = "data/work_events.json";
+
+pub struct LiveBridge {
+    audio_tx: mpsc::Sender<String>,
+    stop_tx: watch::Sender<bool>,
+}
 
 pub struct AppState {
     pub runtime: Mutex<RuntimeSnapshot>,
@@ -33,6 +44,7 @@ pub struct AppState {
     pub graph: Arc<Mutex<ResearchGraph>>,
     pub observer: Arc<Mutex<WorkObserver>>,
     pub scheduler: Mutex<SchedulerHandle>,
+    pub live_bridge: Mutex<Option<LiveBridge>>,
     pub approved_folders: Vec<PathBuf>,
     pub research_topics: Vec<String>,
     pub research_interval_minutes: u64,
@@ -303,6 +315,11 @@ fn pause_maya(state: State<'_, AppState>) -> Result<RuntimeSnapshot, String> {
     if let Ok(mut sched) = state.scheduler.lock() {
         sched.stop();
     }
+    if let Ok(mut live) = state.live_bridge.lock() {
+        if let Some(bridge) = live.take() {
+            let _ = bridge.stop_tx.send(true);
+        }
+    }
     let mut guard = state
         .runtime
         .lock()
@@ -339,6 +356,11 @@ fn trigger_emergency_stop(state: State<'_, AppState>) -> Result<RuntimeSnapshot,
     state.security.emergency_stop().trigger();
     if let Ok(mut sched) = state.scheduler.lock() {
         sched.stop();
+    }
+    if let Ok(mut live) = state.live_bridge.lock() {
+        if let Some(bridge) = live.take() {
+            let _ = bridge.stop_tx.send(true);
+        }
     }
     let mut guard = state
         .runtime
@@ -561,6 +583,194 @@ async fn run_deep_research(
     })
 }
 
+#[tauri::command]
+async fn start_live_voice(app: AppHandle, state: State<'_, AppState>) -> Result<LiveVoiceInfo, String> {
+    if state.security.emergency_stop().is_triggered() {
+        return Err("Emergency stop is active. Click Resume to continue.".to_string());
+    }
+    let api_key = state
+        .gemini
+        .api_key()
+        .ok_or_else(|| "GEMINI_API_KEY is not configured in .env".to_string())?
+        .to_string();
+
+    // Stop any previous session before opening a new one.
+    if let Ok(mut guard) = state.live_bridge.lock() {
+        if let Some(prev) = guard.take() {
+            let _ = prev.stop_tx.send(true);
+        }
+    }
+
+    let mode = state
+        .runtime
+        .lock()
+        .ok()
+        .and_then(|rt| LanguageMode::from_str(&rt.active_language_mode).ok())
+        .unwrap_or(LanguageMode::Auto);
+    let target_language = match mode {
+        LanguageMode::Tamil => Language::Tamil,
+        LanguageMode::Tanglish => Language::Tanglish,
+        LanguageMode::Auto | LanguageMode::English => Language::English,
+    };
+
+    let memory_context = state.memory.recall_context_block("Maya Mahes voice", 2).await;
+    let config = LiveSessionConfig {
+        model: state.live_model.clone(),
+        voice_name: "Fola".to_string(),
+        target_language,
+        preserve_technical_terms: state.preserve_technical_terms,
+        memory_context: if memory_context.is_empty() {
+            None
+        } else {
+            Some(memory_context)
+        },
+    };
+
+    let (mut sink, mut stream) = connect_live_session(
+        &api_key,
+        config.clone(),
+        state.security.emergency_stop().clone(),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let (audio_tx, mut audio_rx) = mpsc::channel::<String>(64);
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+
+    if let Ok(mut guard) = state.live_bridge.lock() {
+        *guard = Some(LiveBridge { audio_tx, stop_tx });
+    }
+    if let Ok(mut rt) = state.runtime.lock() {
+        rt.set_state(MayaState::Listening);
+    }
+
+    let mem = state.memory.clone();
+    let app_events = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut last_user_text = String::new();
+        let mut last_model_text = String::new();
+
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        let end_json = LiveSessionController::build_audio_stream_end_payload().to_string();
+                        let _ = sink.send(Message::Text(end_json.into())).await;
+                        let _ = sink.close().await;
+                        break;
+                    }
+                }
+                Some(b64) = audio_rx.recv() => {
+                    let payload = LiveSessionController::build_audio_input_payload(&b64).to_string();
+                    if sink.send(Message::Text(payload.into())).await.is_err() {
+                        let _ = app_events.emit("maya://live-event", LiveServerEvent::GoAway { time_left: None });
+                        break;
+                    }
+                }
+                next_msg = stream.next() => {
+                    match next_msg {
+                        Some(Ok(msg)) => {
+                            let text = match msg {
+                                Message::Text(t) => t.to_string(),
+                                Message::Binary(b) => String::from_utf8_lossy(&b).to_string(),
+                                Message::Close(_) => break,
+                                _ => continue,
+                            };
+                            if let Ok(raw) = serde_json::from_str::<Value>(&text) {
+                                for event in LiveSessionController::parse_server_messages(&raw) {
+                                    match &event {
+                                        LiveServerEvent::InputTranscript { text } => {
+                                            last_user_text.push_str(text);
+                                        }
+                                        LiveServerEvent::OutputTranscript { text } => {
+                                            last_model_text.push_str(text);
+                                        }
+                                        LiveServerEvent::TurnComplete => {
+                                            if should_retain_conversation(&last_user_text, &last_model_text) {
+                                                let cat = classify_memory_category(&last_user_text);
+                                                let content = format!(
+                                                    "Mahes (voice): {}\nMaya (voice): {}",
+                                                    last_user_text.trim(),
+                                                    last_model_text.trim()
+                                                );
+                                                let m = mem.clone();
+                                                tokio::spawn(async move {
+                                                    let _ = m.retain(&MemoryRecord {
+                                                        category: cat,
+                                                        content,
+                                                        source: "maya-live-voice".to_string(),
+                                                    }).await;
+                                                });
+                                            }
+                                            last_user_text.clear();
+                                            last_model_text.clear();
+                                        }
+                                        _ => {}
+                                    }
+                                    let _ = app_events.emit("maya://live-event", event);
+                                }
+                            }
+                        }
+                        _ => {
+                            let _ = app_events.emit("maya://live-event", LiveServerEvent::GoAway { time_left: None });
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(LiveVoiceInfo {
+        endpoint: GEMINI_LIVE_WS_BASE.to_string(),
+        model: config.model,
+        voice_name: config.voice_name,
+        ready: true,
+    })
+}
+
+#[tauri::command]
+async fn send_live_audio(state: State<'_, AppState>, pcm16_base64: String) -> Result<(), String> {
+    let tx = state
+        .live_bridge
+        .lock()
+        .map_err(|_| "failed to lock live bridge".to_string())?
+        .as_ref()
+        .map(|b| b.audio_tx.clone());
+    if let Some(sender) = tx {
+        let _ = sender.try_send(pcm16_base64);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn stop_live_voice(state: State<'_, AppState>) -> Result<(), String> {
+    if let Ok(mut guard) = state.live_bridge.lock() {
+        if let Some(bridge) = guard.take() {
+            let _ = bridge.stop_tx.send(true);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn delete_memory_bank(state: State<'_, AppState>, bank: String) -> Result<(), String> {
+    let targets: Vec<MemoryCategory> = match bank.trim().to_ascii_lowercase().as_str() {
+        "all" => MemoryCategory::ALL.to_vec(),
+        "profile" => vec![MemoryCategory::Profile],
+        "projects" => vec![MemoryCategory::Projects],
+        "knowledge" => vec![MemoryCategory::Knowledge],
+        "struggles" => vec![MemoryCategory::Struggles],
+        "research" => vec![MemoryCategory::Research],
+        "insights" => vec![MemoryCategory::Insights],
+        other => return Err(format!("Unknown memory bank: '{other}'")),
+    };
+    for cat in targets {
+        state.memory.clear_bank(cat).await.map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     load_env_files();
@@ -592,6 +802,7 @@ pub fn run() {
             graph,
             observer,
             scheduler: Mutex::new(SchedulerHandle::new()),
+            live_bridge: Mutex::new(None),
             approved_folders,
             research_topics: config.research.topics,
             research_interval_minutes: config.research.interval_minutes,
@@ -639,6 +850,10 @@ pub fn run() {
             clear_chat_history,
             chat_with_maya,
             run_deep_research,
+            start_live_voice,
+            send_live_audio,
+            stop_live_voice,
+            delete_memory_bank,
         ])
         .run(tauri::generate_context!())
         .expect("Maya failed to start");

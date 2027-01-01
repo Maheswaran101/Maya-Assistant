@@ -157,6 +157,25 @@ impl HindsightClient {
         Ok(items)
     }
 
+    /// Deletes all memories in a specific Hindsight bank (user privacy control).
+    pub async fn clear_bank(&self, category: MemoryCategory) -> Result<(), MemoryError> {
+        let url = format!(
+            "{}/v1/default/banks/{}/memories",
+            self.base_url,
+            category.bank_id()
+        );
+        let resp = self.http.delete(url).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let err_body = resp.text().await.unwrap_or_default();
+            return Err(MemoryError::Api {
+                status: status.as_u16(),
+                body: err_body,
+            });
+        }
+        Ok(())
+    }
+
     /// Recalls relevant memories across core banks and formats a concise prompt block.
     /// Returns an empty string gracefully when Hindsight is unreachable.
     pub async fn recall_context_block(&self, query: &str, per_bank: usize) -> String {

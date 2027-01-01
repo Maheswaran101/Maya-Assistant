@@ -29,4 +29,6 @@ maya-graph = { path = "../../../crates/maya-graph" }
 maya-observer = { path = "../../../crates/maya-observer" }
 maya-cua = { path = "../../../crates/maya-cua" }
 maya-scheduler = { path = "../../../crates/maya-scheduler" }
+futures-util = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }

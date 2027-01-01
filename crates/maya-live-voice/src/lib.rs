@@ -1,11 +1,34 @@
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::{SinkExt, StreamExt};
 use maya_language::{system_instruction, Language};
 use maya_security::EmergencyStop;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::time::Duration;
+use thiserror::Error;
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 /// Default Gemini Live API WebSocket endpoint (v1beta BidiGenerateContent).
 pub const GEMINI_LIVE_WS_BASE: &str =
     "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+
+#[derive(Debug, Error)]
+pub enum LiveVoiceError {
+    #[error("WebSocket error: {0}")]
+    WebSocket(#[from] tokio_tungstenite::tungstenite::Error),
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("timed out waiting for Gemini Live setupComplete")]
+    SetupTimeout,
+    #[error("Gemini Live session closed before setup completed")]
+    ClosedEarly,
+    #[error("Emergency stop is active")]
+    EmergencyStopped,
+}
 
 /// Configuration for a real-time Gemini Live voice session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -14,7 +37,7 @@ pub struct LiveSessionConfig {
     pub voice_name: String,
     pub target_language: Language,
     pub preserve_technical_terms: bool,
-    pub enable_proactive_audio: bool,
+    pub memory_context: Option<String>,
 }
 
 impl Default for LiveSessionConfig {
@@ -24,7 +47,7 @@ impl Default for LiveSessionConfig {
             voice_name: "Fola".to_string(),
             target_language: Language::English,
             preserve_technical_terms: true,
-            enable_proactive_audio: true,
+            memory_context: None,
         }
     }
 }
@@ -42,15 +65,27 @@ pub enum LiveVoiceState {
 }
 
 /// Normalized server event parsed from Gemini Live WebSocket frames.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LiveServerEvent {
     SetupComplete,
     AudioBase64 { mime_type: String, data: String },
+    InputTranscript { text: String },
+    OutputTranscript { text: String },
     TextDelta { text: String },
+    ToolCall { name: String, id: String, args: Value },
     Interrupted,
     TurnComplete,
+    GoAway { time_left: Option<String> },
     Unknown,
+}
+
+/// Filters tiny leading all-zero PCM chunks (`<= 4` decoded bytes) per Gemini Live guidance.
+pub fn is_tiny_zero_pcm_chunk(base64_data: &str) -> bool {
+    match BASE64.decode(base64_data.trim()) {
+        Ok(bytes) => bytes.is_empty() || (bytes.len() <= 4 && bytes.iter().all(|&b| b == 0)),
+        Err(_) => true,
+    }
 }
 
 /// State machine coordinating barge-in (interruptions) and emergency stop.
@@ -119,8 +154,16 @@ impl LiveSessionController {
             format!("models/{}", self.config.model)
         };
 
+        let memory_block = self
+            .config
+            .memory_context
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| format!("\n{s}"))
+            .unwrap_or_default();
+
         let sys_text = format!(
-            "You are Maya, Mahes's real-time personal AI research and work companion. Speak concisely and naturally. {}",
+            "You are Maya, Mahes's real-time personal AI research and work companion. Speak concisely and naturally. Understand English, Tamil (தமிழ்), and Tanglish seamlessly and match Mahes's language. {}{memory_block}",
             system_instruction(self.config.target_language, self.config.preserve_technical_terms)
         );
 
@@ -137,6 +180,8 @@ impl LiveSessionController {
                         }
                     }
                 },
+                "inputAudioTranscription": {},
+                "outputAudioTranscription": {},
                 "systemInstruction": {
                     "parts": [{ "text": sys_text }]
                 }
@@ -144,20 +189,72 @@ impl LiveSessionController {
         })
     }
 
+    /// Builds a `realtimeInput.audio` frame carrying 16 kHz mono PCM16 base64 data.
     pub fn build_audio_input_payload(pcm16_base64: &str) -> Value {
         json!({
             "realtimeInput": {
-                "mediaChunks": [{
+                "audio": {
                     "mimeType": "audio/pcm;rate=16000",
                     "data": pcm16_base64
-                }]
+                }
             }
         })
     }
 
-    pub fn parse_server_message(raw: &Value) -> LiveServerEvent {
+    /// Signals end-of-speech / mic pause to flush server-side audio buffers.
+    pub fn build_audio_stream_end_payload() -> Value {
+        json!({
+            "realtimeInput": {
+                "audioStreamEnd": true
+            }
+        })
+    }
+
+    /// Sends a discrete text prompt into an active Live session.
+    pub fn build_text_input_payload(text: &str) -> Value {
+        json!({
+            "realtimeInput": {
+                "text": text
+            }
+        })
+    }
+
+    /// Parses one server WebSocket frame into one or more normalized events.
+    pub fn parse_server_messages(raw: &Value) -> Vec<LiveServerEvent> {
+        let mut events = Vec::new();
+
         if raw.get("setupComplete").is_some() {
-            return LiveServerEvent::SetupComplete;
+            events.push(LiveServerEvent::SetupComplete);
+            return events;
+        }
+
+        if let Some(go_away) = raw.get("goAway") {
+            let time_left = go_away
+                .get("timeLeft")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            events.push(LiveServerEvent::GoAway { time_left });
+        }
+
+        if let Some(tool_call) = raw.get("toolCall") {
+            if let Some(calls) = tool_call.get("functionCalls").and_then(|v| v.as_array()) {
+                for call in calls {
+                    let name = call
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let id = call
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let args = call.get("args").cloned().unwrap_or(Value::Null);
+                    if !name.is_empty() {
+                        events.push(LiveServerEvent::ToolCall { name, id, args });
+                    }
+                }
+            }
         }
 
         if let Some(content) = raw.get("serverContent") {
@@ -166,8 +263,29 @@ impl LiveSessionController {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
             {
-                return LiveServerEvent::Interrupted;
+                events.push(LiveServerEvent::Interrupted);
             }
+
+            if let Some(input_tr) = content.get("inputTranscription") {
+                if let Some(text) = input_tr.get("text").and_then(|v| v.as_str()) {
+                    if !text.is_empty() {
+                        events.push(LiveServerEvent::InputTranscript {
+                            text: text.to_string(),
+                        });
+                    }
+                }
+            }
+
+            if let Some(output_tr) = content.get("outputTranscription") {
+                if let Some(text) = output_tr.get("text").and_then(|v| v.as_str()) {
+                    if !text.is_empty() {
+                        events.push(LiveServerEvent::OutputTranscript {
+                            text: text.to_string(),
+                        });
+                    }
+                }
+            }
+
             if let Some(parts) = content
                 .get("modelTurn")
                 .and_then(|t| t.get("parts"))
@@ -176,34 +294,96 @@ impl LiveSessionController {
                 for part in parts {
                     if let Some(inline) = part.get("inlineData") {
                         if let Some(data) = inline.get("data").and_then(|d| d.as_str()) {
-                            let mime_type = inline
-                                .get("mimeType")
-                                .and_then(|m| m.as_str())
-                                .unwrap_or("audio/pcm;rate=24000")
-                                .to_string();
-                            return LiveServerEvent::AudioBase64 {
-                                mime_type,
-                                data: data.to_string(),
-                            };
+                            if !is_tiny_zero_pcm_chunk(data) {
+                                let mime_type = inline
+                                    .get("mimeType")
+                                    .and_then(|m| m.as_str())
+                                    .unwrap_or("audio/pcm;rate=24000")
+                                    .to_string();
+                                events.push(LiveServerEvent::AudioBase64 {
+                                    mime_type,
+                                    data: data.to_string(),
+                                });
+                            }
                         }
                     }
                     if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
-                        return LiveServerEvent::TextDelta {
-                            text: text.to_string(),
-                        };
+                        if !text.is_empty() {
+                            events.push(LiveServerEvent::TextDelta {
+                                text: text.to_string(),
+                            });
+                        }
                     }
                 }
             }
+
             if content
                 .get("turnComplete")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
             {
-                return LiveServerEvent::TurnComplete;
+                events.push(LiveServerEvent::TurnComplete);
             }
         }
 
-        LiveServerEvent::Unknown
+        if events.is_empty() {
+            events.push(LiveServerEvent::Unknown);
+        }
+        events
+    }
+
+    pub fn parse_server_message(raw: &Value) -> LiveServerEvent {
+        Self::parse_server_messages(raw)
+            .into_iter()
+            .next()
+            .unwrap_or(LiveServerEvent::Unknown)
+    }
+}
+
+pub type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
+pub type WsStream = SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
+
+/// Opens a live `BidiGenerateContent` WebSocket session, sends setup, and waits for `setupComplete`.
+pub async fn connect_live_session(
+    api_key: &str,
+    config: LiveSessionConfig,
+    emergency_stop: EmergencyStop,
+) -> Result<(WsSink, WsStream), LiveVoiceError> {
+    if emergency_stop.is_triggered() {
+        return Err(LiveVoiceError::EmergencyStopped);
+    }
+
+    let url = format!("{GEMINI_LIVE_WS_BASE}?key={api_key}");
+    let (ws_stream, _) = connect_async(&url).await?;
+    let (mut sink, mut stream) = ws_stream.split();
+
+    let ctrl = LiveSessionController::new(config, emergency_stop);
+    let setup_json = serde_json::to_string(&ctrl.build_setup_payload())?;
+    sink.send(Message::Text(setup_json.into())).await?;
+
+    let setup_wait = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(msg) = stream.next().await {
+            let msg = msg?;
+            let text = match msg {
+                Message::Text(t) => t.to_string(),
+                Message::Binary(b) => String::from_utf8_lossy(&b).to_string(),
+                Message::Close(_) => return Err(LiveVoiceError::ClosedEarly),
+                _ => continue,
+            };
+            if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                if val.get("setupComplete").is_some() {
+                    return Ok(());
+                }
+            }
+        }
+        Err(LiveVoiceError::ClosedEarly)
+    })
+    .await;
+
+    match setup_wait {
+        Ok(Ok(())) => Ok((sink, stream)),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(LiveVoiceError::SetupTimeout),
     }
 }
 
@@ -212,22 +392,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn setup_payload_uses_configured_model_and_tanglish_prompt() {
+    fn setup_payload_uses_configured_model_transcription_and_tanglish() {
         let ctrl = LiveSessionController::new(
             LiveSessionConfig {
                 model: "gemini-live-1".to_string(),
                 target_language: Language::Tanglish,
+                memory_context: Some("Mahes likes Rust and Tauri.".to_string()),
                 ..Default::default()
             },
             EmergencyStop::new(),
         );
         let payload = ctrl.build_setup_payload();
         assert_eq!(payload["setup"]["model"], "models/gemini-live-1");
+        assert!(payload["setup"].get("inputAudioTranscription").is_some());
+        assert!(payload["setup"].get("outputAudioTranscription").is_some());
         let prompt = payload["setup"]["systemInstruction"]["parts"][0]["text"]
             .as_str()
             .unwrap();
         assert!(prompt.contains("Tanglish"));
-        assert!(prompt.contains("Mahes"));
+        assert!(prompt.contains("Mahes likes Rust and Tauri."));
+    }
+
+    #[test]
+    fn audio_input_payload_uses_realtime_audio_field() {
+        let payload = LiveSessionController::build_audio_input_payload("AAAA");
+        assert_eq!(
+            payload["realtimeInput"]["audio"]["mimeType"],
+            "audio/pcm;rate=16000"
+        );
+        assert_eq!(payload["realtimeInput"]["audio"]["data"], "AAAA");
+    }
+
+    #[test]
+    fn filters_tiny_zero_pcm_chunks() {
+        assert!(is_tiny_zero_pcm_chunk(&BASE64.encode([0u8, 0u8])));
+        assert!(is_tiny_zero_pcm_chunk(&BASE64.encode([0u8, 0u8, 0u8, 0u8])));
+        assert!(!is_tiny_zero_pcm_chunk(&BASE64.encode([10u8, 20u8, 30u8, 40u8, 50u8, 60u8])));
     }
 
     #[test]
@@ -246,22 +446,30 @@ mod tests {
     }
 
     #[test]
-    fn parses_live_server_events() {
-        assert_eq!(
-            LiveSessionController::parse_server_message(&json!({ "setupComplete": {} })),
-            LiveServerEvent::SetupComplete
-        );
+    fn parses_live_server_events_including_transcripts_and_go_away() {
+        let events = LiveSessionController::parse_server_messages(&json!({
+            "serverContent": {
+                "inputTranscription": { "text": "Vanakkam Maya" },
+                "outputTranscription": { "text": "Vanakkam Mahes!" },
+                "turnComplete": true
+            }
+        }));
+        assert_eq!(events.len(), 3);
+        assert!(events.contains(&LiveServerEvent::InputTranscript {
+            text: "Vanakkam Maya".to_string()
+        }));
+        assert!(events.contains(&LiveServerEvent::OutputTranscript {
+            text: "Vanakkam Mahes!".to_string()
+        }));
+        assert!(events.contains(&LiveServerEvent::TurnComplete));
+
         assert_eq!(
             LiveSessionController::parse_server_message(
-                &json!({ "serverContent": { "interrupted": true } })
+                &json!({ "goAway": { "timeLeft": "45s" } })
             ),
-            LiveServerEvent::Interrupted
-        );
-        assert_eq!(
-            LiveSessionController::parse_server_message(
-                &json!({ "serverContent": { "turnComplete": true } })
-            ),
-            LiveServerEvent::TurnComplete
+            LiveServerEvent::GoAway {
+                time_left: Some("45s".to_string())
+            }
         );
     }
 }
