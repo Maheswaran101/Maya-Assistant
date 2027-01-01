@@ -163,6 +163,7 @@ wobnimo-mascot {
   width: 168px;
   height: 168px;
   display: block;
+  cursor: pointer;
 }
 
 .status {

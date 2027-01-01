@@ -16,7 +16,7 @@ use serde::Serialize;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Mutex;
-use tauri::State;
+use tauri::{Manager, PhysicalPosition, State};
 
 pub struct AppState {
     pub runtime: Mutex<RuntimeSnapshot>,
@@ -421,6 +421,25 @@ pub fn run() {
             preserve_technical_terms: config.language.preserve_technical_terms,
         })
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                if let (Ok(Some(monitor)), Ok(win_size)) =
+                    (window.primary_monitor(), window.outer_size())
+                {
+                    let screen = monitor.size();
+                    let right_margin = 24u32;
+                    let bottom_margin = 64u32;
+                    let x = screen
+                        .width
+                        .saturating_sub(win_size.width + right_margin) as i32;
+                    let y = screen
+                        .height
+                        .saturating_sub(win_size.height + bottom_margin) as i32;
+                    let _ = window.set_position(PhysicalPosition::new(x, y));
+                }
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_runtime_snapshot,
             get_gemini_status,

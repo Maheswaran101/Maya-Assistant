@@ -513,6 +513,23 @@ async function setupTauriWindow() {
   }
 }
 
+let mascotPointerDown: { x: number; y: number } | null = null;
+mascot.addEventListener("pointerdown", (event) => {
+  const e = event as PointerEvent;
+  mascotPointerDown = { x: e.clientX, y: e.clientY };
+});
+mascot.addEventListener("pointerup", (event) => {
+  if (!mascotPointerDown) return;
+  const e = event as PointerEvent;
+  const dx = Math.abs(e.clientX - mascotPointerDown.x);
+  const dy = Math.abs(e.clientY - mascotPointerDown.y);
+  mascotPointerDown = null;
+  // Short click toggles Maya ON <-> OFF; dragging moves her smoothly.
+  if (dx < 6 && dy < 6) {
+    void handleActivate();
+  }
+});
+
 activateBtn.addEventListener("click", handleActivate);
 pauseBtn.addEventListener("click", handlePauseToggle);
 voiceBtn.addEventListener("click", () => {
