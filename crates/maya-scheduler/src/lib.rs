@@ -95,15 +95,15 @@ impl SchedulerHandle {
         self.running
     }
 
-    /// Starts the event-driven approved-folder watcher and returns a receiver for detected events.
+    /// Starts the event-driven approved-folder watcher and returns a stop receiver for background tasks.
     pub fn start_folder_watcher(
         &mut self,
         approved_folders: &[PathBuf],
         event_tx: mpsc::UnboundedSender<WorkEvent>,
-    ) -> Result<(), notify::Error> {
+    ) -> Result<watch::Receiver<bool>, notify::Error> {
         self.stop();
 
-        let (stop_tx, _stop_rx) = watch::channel(false);
+        let (stop_tx, stop_rx) = watch::channel(false);
         let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
             if let Ok(event) = res {
                 for path in event.paths {
@@ -136,7 +136,7 @@ impl SchedulerHandle {
         self.stop_tx = Some(stop_tx);
         self.watcher = Some(watcher);
         self.running = true;
-        Ok(())
+        Ok(stop_rx)
     }
 
     /// Marks the scheduler active even when no approved folders are configured yet.

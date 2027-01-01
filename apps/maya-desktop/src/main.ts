@@ -252,6 +252,34 @@ async function toggleVoiceCapture() {
   try {
     if (isTauri) {
       const { listen } = await import("@tauri-apps/api/event");
+      let liveUserBody: HTMLDivElement | null = null;
+      let liveMayaBody: HTMLDivElement | null = null;
+      const updateStreamingBubble = (role: "user" | "maya", chunk: string) => {
+        const existing = role === "user" ? liveUserBody : liveMayaBody;
+        if (existing) {
+          existing.textContent = `${existing.textContent ?? ""}${chunk}`;
+          chatLog.scrollTop = chatLog.scrollHeight;
+          return;
+        }
+        const wrapper = document.createElement("div");
+        wrapper.className = `msg ${role}-msg`;
+        const meta = document.createElement("div");
+        meta.className = "msg-meta";
+        meta.textContent = role === "user" ? "Voice" : "Live";
+        const body = document.createElement("div");
+        body.className = "msg-text";
+        body.textContent = chunk;
+        wrapper.appendChild(meta);
+        wrapper.appendChild(body);
+        chatLog.appendChild(wrapper);
+        chatLog.scrollTop = chatLog.scrollHeight;
+        if (role === "user") {
+          liveUserBody = body;
+        } else {
+          liveMayaBody = body;
+        }
+      };
+
       liveUnlisten = await listen<{
         kind: string;
         data?: string;
@@ -265,13 +293,17 @@ async function toggleVoiceCapture() {
           pcmPlayer.playBase64(payload.data);
         } else if (payload.kind === "interrupted") {
           pcmPlayer.flush();
+          liveUserBody = null;
+          liveMayaBody = null;
           currentState = "listening";
           render("Interrupted — listening...");
         } else if (payload.kind === "output_transcript" && payload.text) {
-          appendMessage("maya", payload.text, "Live");
+          updateStreamingBubble("maya", payload.text);
         } else if (payload.kind === "input_transcript" && payload.text) {
-          appendMessage("user", payload.text, "Voice");
+          updateStreamingBubble("user", payload.text);
         } else if (payload.kind === "turn_complete") {
+          liveUserBody = null;
+          liveMayaBody = null;
           if (micActive && !paused) {
             currentState = "listening";
             render();
@@ -303,6 +335,8 @@ async function toggleVoiceCapture() {
 
     if (isTauri) {
       processorNode = audioCtx.createScriptProcessor(2048, 1, 1);
+      const silentGain = audioCtx.createGain();
+      silentGain.gain.value = 0;
       const sampleRate = audioCtx.sampleRate;
       processorNode.onaudioprocess = (evt) => {
         if (!micActive || paused) return;
@@ -311,7 +345,8 @@ async function toggleVoiceCapture() {
         void invokeBackend("send_live_audio", { pcm16Base64: b64 }).catch(() => {});
       };
       source.connect(processorNode);
-      processorNode.connect(audioCtx.destination);
+      processorNode.connect(silentGain);
+      silentGain.connect(audioCtx.destination);
     }
 
     const data = new Float32Array(analyser.fftSize);

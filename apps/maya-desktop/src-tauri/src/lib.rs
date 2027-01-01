@@ -227,9 +227,13 @@ fn activate_maya_background(state: State<'_, AppState>) -> Result<RuntimeSnapsho
             .lock()
             .map_err(|_| "failed to lock scheduler".to_string())?;
         if !state.approved_folders.is_empty() {
-            let _ = sched.start_folder_watcher(&state.approved_folders, evt_tx.clone());
+            match sched.start_folder_watcher(&state.approved_folders, evt_tx.clone()) {
+                Ok(rx) => rx,
+                Err(_) => sched.mark_running(),
+            }
+        } else {
+            sched.mark_running()
         }
-        sched.mark_running()
     };
 
     let obs_arc = Arc::clone(&state.observer);
