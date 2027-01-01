@@ -1,3 +1,7 @@
+pub mod sync_queue;
+
+pub use sync_queue::{is_private_window_title, OfflineMemoryQueue, PendingMemory};
+
 use maya_security::{is_sensitive_path, redact_secrets, SecurityPolicy};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

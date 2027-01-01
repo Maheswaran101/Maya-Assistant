@@ -16,7 +16,9 @@ use maya_memory::{
     classify_memory_category, should_retain_conversation, HindsightClient, MemoryCategory,
     MemoryRecord,
 };
-use maya_observer::{WorkEvent, WorkInsight, WorkObserver};
+use maya_observer::{
+    is_private_window_title, OfflineMemoryQueue, WorkEvent, WorkInsight, WorkObserver,
+};
 use maya_research::{format_briefing_context, EvidenceKind, ResearchBriefing, ResearchEngine};
 use maya_scheduler::{GitChangeTracker, SchedulerHandle};
 use maya_security::{
@@ -27,7 +29,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, State};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tokio::sync::{mpsc, watch};
@@ -35,6 +37,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 const GRAPH_DATA_FILE: &str = "data/research_graph.json";
 const OBSERVER_DATA_FILE: &str = "data/work_events.json";
+const PENDING_DATA_FILE: &str = "data/pending_memories.json";
 
 pub struct LiveBridge {
     audio_tx: mpsc::Sender<String>,
@@ -46,6 +49,7 @@ pub struct AppState {
     pub history: Mutex<Vec<ChatMessage>>,
     pub graph: Arc<Mutex<ResearchGraph>>,
     pub observer: Arc<Mutex<WorkObserver>>,
+    pub pending_queue: Arc<Mutex<OfflineMemoryQueue>>,
     pub scheduler: Mutex<SchedulerHandle>,
     pub live_bridge: Mutex<Option<LiveBridge>>,
     pub denoiser: Mutex<RnnoisePipeline>,
@@ -251,11 +255,68 @@ fn set_maya_state(state: State<'_, AppState>, next: String) -> Result<RuntimeSna
     Ok(guard.clone())
 }
 
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn parse_category(name: &str) -> MemoryCategory {
+    match name {
+        "profile" => MemoryCategory::Profile,
+        "projects" => MemoryCategory::Projects,
+        "knowledge" => MemoryCategory::Knowledge,
+        "struggles" => MemoryCategory::Struggles,
+        "research" => MemoryCategory::Research,
+        "insights" => MemoryCategory::Insights,
+        _ => MemoryCategory::Projects,
+    }
+}
+
+/// Reads only the foreground window title (no screenshots, no keystrokes) on Windows.
+fn read_active_window_title() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        let script = r#"
+Add-Type -TypeDefinition 'using System; using System.Text; using System.Runtime.InteropServices; public class Win { [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n); }'
+$h = [Win]::GetForegroundWindow()
+$sb = New-Object System.Text.StringBuilder 256
+[Win]::GetWindowText($h, $sb, 256) | Out-Null
+$sb.ToString()
+"#;
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let title = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if title.is_empty() || is_private_window_title(&title) {
+            None
+        } else {
+            Some(title)
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+fn queue_local_memory(queue: &Arc<Mutex<OfflineMemoryQueue>>, category: &str, content: &str, source: &str) {
+    if let Ok(mut q) = queue.lock() {
+        q.enqueue(category, content, source, now_unix_secs());
+        let _ = q.save_json(PENDING_DATA_FILE);
+    }
+}
+
 #[tauri::command]
 fn activate_maya_background(state: State<'_, AppState>) -> Result<RuntimeSnapshot, String> {
     state.security.emergency_stop().reset();
 
-    // Start event-driven watcher + periodic Git & research scheduler.
+    // Start event-driven watcher + periodic Git, window-title, offline-sync & research scheduler.
     let (evt_tx, mut evt_rx) = mpsc::unbounded_channel::<WorkEvent>();
     let mut stop_rx = {
         let mut sched = state
@@ -273,6 +334,7 @@ fn activate_maya_background(state: State<'_, AppState>) -> Result<RuntimeSnapsho
     };
 
     let obs_arc = Arc::clone(&state.observer);
+    let queue_arc = Arc::clone(&state.pending_queue);
     let policy = state.security.clone();
     let approved_folders = state.approved_folders.clone();
     let graph_arc = Arc::clone(&state.graph);
@@ -283,11 +345,13 @@ fn activate_maya_background(state: State<'_, AppState>) -> Result<RuntimeSnapsho
 
     tauri::async_runtime::spawn(async move {
         let mut git_tracker = GitChangeTracker::new();
+        let mut last_window_title = String::new();
         let mut git_tick = tokio::time::interval(Duration::from_secs(30));
+        let mut window_tick = tokio::time::interval(Duration::from_secs(20));
+        let mut sync_tick = tokio::time::interval(Duration::from_secs(45));
         let mut research_tick = tokio::time::interval(Duration::from_secs(interval_mins * 60));
         let mut topic_idx = 0usize;
 
-        // Skip immediate first fire on research so startup stays lightweight.
         research_tick.tick().await;
 
         loop {
@@ -300,9 +364,28 @@ fn activate_maya_background(state: State<'_, AppState>) -> Result<RuntimeSnapsho
                 maybe_evt = evt_rx.recv() => {
                     if let Some(evt) = maybe_evt {
                         if let Ok(mut obs) = obs_arc.lock() {
-                            if obs.record(evt, &policy) {
+                            if obs.record(evt.clone(), &policy) {
                                 let _ = obs.save_json(OBSERVER_DATA_FILE);
+                                queue_local_memory(
+                                    &queue_arc,
+                                    "projects",
+                                    &format!("[{}] {}", evt.project, evt.detail),
+                                    "maya-observer:file",
+                                );
                             }
+                        }
+                    }
+                }
+                _ = window_tick.tick() => {
+                    if let Some(title) = read_active_window_title() {
+                        if title != last_window_title {
+                            last_window_title = title.clone();
+                            queue_local_memory(
+                                &queue_arc,
+                                "projects",
+                                &format!("Active window/tab: {title}"),
+                                "maya-observer:window",
+                            );
                         }
                     }
                 }
@@ -314,14 +397,49 @@ fn activate_maya_background(state: State<'_, AppState>) -> Result<RuntimeSnapsho
                                     let _ = obs.save_json(OBSERVER_DATA_FILE);
                                 }
                             }
-                            let mem = memory_client.clone();
-                            tokio::spawn(async move {
-                                let _ = mem.retain(&MemoryRecord {
-                                    category: MemoryCategory::Projects,
-                                    content: format!("[{}] {}", evt.project, evt.detail),
-                                    source: "maya-scheduler:git".to_string(),
-                                }).await;
-                            });
+                            let msg = format!("[{}] {}", evt.project, evt.detail);
+                            if memory_client.retain(&MemoryRecord {
+                                category: MemoryCategory::Projects,
+                                content: msg.clone(),
+                                source: "maya-scheduler:git".to_string(),
+                            }).await.is_err() {
+                                queue_local_memory(&queue_arc, "projects", &msg, "maya-scheduler:git");
+                            }
+                        }
+                    }
+                }
+                _ = sync_tick.tick() => {
+                    // Auto-flush locally queued offline memories whenever Hindsight is reachable.
+                    let batch = {
+                        if let Ok(mut q) = queue_arc.lock() {
+                            if q.is_empty() {
+                                Vec::new()
+                            } else {
+                                let drained = q.drain_batch(10);
+                                let _ = q.save_json(PENDING_DATA_FILE);
+                                drained
+                            }
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    if !batch.is_empty() {
+                        let mut failed = Vec::new();
+                        for item in batch {
+                            let res = memory_client.retain(&MemoryRecord {
+                                category: parse_category(&item.category),
+                                content: item.content.clone(),
+                                source: item.source.clone(),
+                            }).await;
+                            if res.is_err() {
+                                failed.push(item);
+                            }
+                        }
+                        if !failed.is_empty() {
+                            if let Ok(mut q) = queue_arc.lock() {
+                                q.requeue_front(failed);
+                                let _ = q.save_json(PENDING_DATA_FILE);
+                            }
                         }
                     }
                 }
@@ -332,11 +450,13 @@ fn activate_maya_background(state: State<'_, AppState>) -> Result<RuntimeSnapsho
                         if !briefing.items.is_empty() {
                             persist_briefing_to_graph(&graph_arc, &briefing);
                             let summary = format_briefing_context(&briefing);
-                            let _ = memory_client.retain(&MemoryRecord {
+                            if memory_client.retain(&MemoryRecord {
                                 category: MemoryCategory::Research,
-                                content: summary,
+                                content: summary.clone(),
                                 source: "maya-scheduler:research".to_string(),
-                            }).await;
+                            }).await.is_err() {
+                                queue_local_memory(&queue_arc, "research", &summary, "maya-scheduler:research");
+                            }
                         }
                     }
                 }
@@ -942,6 +1062,7 @@ pub fn run() {
     );
     let graph = Arc::new(Mutex::new(ResearchGraph::load_or_new(GRAPH_DATA_FILE)));
     let observer = Arc::new(Mutex::new(WorkObserver::load_or_new(OBSERVER_DATA_FILE)));
+    let pending_queue = Arc::new(Mutex::new(OfflineMemoryQueue::load_or_new(PENDING_DATA_FILE)));
 
     tauri::Builder::default()
         .manage(AppState {
@@ -949,6 +1070,7 @@ pub fn run() {
             history: Mutex::new(Vec::new()),
             graph,
             observer,
+            pending_queue,
             scheduler: Mutex::new(SchedulerHandle::new()),
             live_bridge: Mutex::new(None),
             denoiser: Mutex::new(RnnoisePipeline::new()),

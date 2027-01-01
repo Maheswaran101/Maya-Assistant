@@ -665,6 +665,9 @@ async function setupTauriWindow() {
     applyGeminiStatus(gemStatus);
     if (gemStatus?.api_key_configured) {
       await handleActivate();
+    } else {
+      // Keep local privacy-safe monitoring + offline memory queue running even without Gemini key.
+      applySnapshot(await invokeBackend<RuntimeSnapshot>("activate_maya_background"));
     }
   } catch (err) {
     console.error("Failed to load Maya status:", err);
