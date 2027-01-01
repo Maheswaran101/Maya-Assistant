@@ -235,6 +235,25 @@ wobnimo-mascot {
   color: #fecaca;
 }
 
+.approval-card {
+  align-self: stretch;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(251, 191, 36, 0.5);
+  color: #fef3c7;
+}
+
+.approval-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.approval-actions button {
+  flex: 1;
+  padding: 5px 8px;
+  font-size: 11px;
+}
+
 .msg-meta {
   font-size: 10px;
   color: #93c5fd;

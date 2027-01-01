@@ -1,3 +1,7 @@
+pub mod native;
+
+pub use native::NativeCuaDriver;
+
 use maya_security::{detect_dangerous_command, ActionRisk, ApprovalDecision, SecurityPolicy};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -56,13 +60,13 @@ pub enum CuaError {
     Driver(String),
 }
 
-/// Pluggable trait implemented by Mahes's existing Windows host CUA driver.
+/// Pluggable trait implemented by Maya's host CUA driver (runs on Windows host, never in Linux Docker).
 pub trait CuaDriver: Send + Sync {
     fn name(&self) -> &str;
     fn execute(&self, action: &CuaAction) -> Result<CuaResult, CuaError>;
 }
 
-/// Safe dry-run driver used for testing until the real host CUA driver is attached.
+/// Safe dry-run driver used for unit tests or dry-run mode.
 #[derive(Debug, Default)]
 pub struct DryRunCuaDriver;
 

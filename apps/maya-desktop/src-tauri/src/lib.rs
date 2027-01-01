@@ -1,9 +1,10 @@
 use futures_util::{SinkExt, StreamExt};
 use maya_audio::RnnoisePipeline;
 use maya_core::{MayaConfig, MayaState, RuntimeSnapshot};
-use maya_cua::{DryRunCuaDriver, GuardedCuaExecutor};
+use maya_cua::{CuaAction, CuaResult, GuardedCuaExecutor, NativeCuaDriver};
 use maya_gemini::{
-    ChatMessage, FunctionCall, GeminiClient, GeminiStatus, GenerateOptions, GroundingSource,
+    ChatMessage, FunctionCall, FunctionDeclaration, GeminiClient, GeminiStatus, GenerateOptions,
+    GroundingSource,
 };
 use maya_graph::{GraphifyCli, ResearchGraph};
 use maya_language::{resolve_language, system_instruction, Language, LanguageMode};
@@ -22,7 +23,7 @@ use maya_security::{
     detect_dangerous_command, sanitize_user_input, SecurityPolicy, MAX_INPUT_CHARS,
 };
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -51,11 +52,12 @@ pub struct AppState {
     pub research_topics: Vec<String>,
     pub research_interval_minutes: u64,
     pub security: SecurityPolicy,
+    pub cua_armed: Mutex<bool>,
     pub gemini: GeminiClient,
     pub research: ResearchEngine,
     pub memory: HindsightClient,
     pub graphify: GraphifyCli,
-    pub cua: GuardedCuaExecutor<DryRunCuaDriver>,
+    pub cua: GuardedCuaExecutor<NativeCuaDriver>,
     pub live_model: String,
     pub preserve_technical_terms: bool,
 }
@@ -460,10 +462,36 @@ async fn chat_with_maya(
         hist.clone()
     };
 
+    let cua_armed = state.cua_armed.lock().map(|v| *v).unwrap_or(false);
+    let function_declarations = if cua_armed {
+        vec![
+            FunctionDeclaration {
+                name: "open_app".to_string(),
+                description: "Open a Windows application by name or path (e.g., notepad, calc, code).".to_string(),
+                parameters: json!({
+                    "type": "OBJECT",
+                    "properties": { "name": { "type": "STRING" } },
+                    "required": ["name"]
+                }),
+            },
+            FunctionDeclaration {
+                name: "run_shell".to_string(),
+                description: "Request execution of a shell command after explicit user approval.".to_string(),
+                parameters: json!({
+                    "type": "OBJECT",
+                    "properties": { "command": { "type": "STRING" } },
+                    "required": ["command"]
+                }),
+            },
+        ]
+    } else {
+        Vec::new()
+    };
+
     let options = GenerateOptions {
         system_instruction: Some(sys_prompt),
         use_search_grounding: use_search.unwrap_or(false),
-        function_declarations: Vec::new(),
+        function_declarations,
         temperature: Some(0.5),
     };
 
@@ -795,6 +823,39 @@ async fn delete_memory_bank(state: State<'_, AppState>, bank: String) -> Result<
     Ok(())
 }
 
+#[tauri::command]
+fn toggle_cua_enabled(state: State<'_, AppState>, enabled: bool) -> Result<bool, String> {
+    let mut armed = state
+        .cua_armed
+        .lock()
+        .map_err(|_| "failed to lock CUA armed flag".to_string())?;
+    *armed = enabled;
+    Ok(*armed)
+}
+
+#[tauri::command]
+fn approve_cua_action(
+    state: State<'_, AppState>,
+    action: CuaAction,
+    approved: bool,
+) -> Result<CuaResult, String> {
+    let armed = state.cua_armed.lock().map(|v| *v).unwrap_or(false);
+    let mut policy = state.security.clone();
+    policy.cua_enabled = armed;
+
+    if !approved {
+        return Ok(CuaResult {
+            success: false,
+            message: format!("Cancelled '{}' by user.", action.label()),
+        });
+    }
+
+    state
+        .cua
+        .run(&action, &policy, true)
+        .map_err(|e| e.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     load_env_files();
@@ -832,11 +893,12 @@ pub fn run() {
             research_topics: config.research.topics,
             research_interval_minutes: config.research.interval_minutes,
             security,
+            cua_armed: Mutex::new(config.security.cua_enabled_by_default),
             gemini,
             research: ResearchEngine::default(),
             memory,
             graphify,
-            cua: GuardedCuaExecutor::new(DryRunCuaDriver),
+            cua: GuardedCuaExecutor::new(NativeCuaDriver::new()),
             live_model: config.gemini.live_model,
             preserve_technical_terms: config.language.preserve_technical_terms,
         })
@@ -879,6 +941,8 @@ pub fn run() {
             send_live_audio,
             stop_live_voice,
             delete_memory_bank,
+            toggle_cua_enabled,
+            approve_cua_action,
         ])
         .run(tauri::generate_context!())
         .expect("Maya failed to start");

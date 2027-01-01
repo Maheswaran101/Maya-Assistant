@@ -84,6 +84,7 @@ app.innerHTML = `
       <div class="chat-meta">
         <div class="chip-group">
           <button type="button" id="search-toggle" class="chip">Search: Off</button>
+          <button type="button" id="cua-toggle" class="chip">CUA: Off</button>
           <button type="button" id="research-btn" class="chip accent">Research</button>
         </div>
         <button type="button" id="clear-chat" class="chip">Clear</button>
@@ -112,8 +113,10 @@ const chatForm = document.querySelector<HTMLFormElement>("#chat-form")!;
 const chatInput = document.querySelector<HTMLInputElement>("#chat-input")!;
 const sendBtn = document.querySelector<HTMLButtonElement>("#send-btn")!;
 const searchToggle = document.querySelector<HTMLButtonElement>("#search-toggle")!;
+const cuaToggle = document.querySelector<HTMLButtonElement>("#cua-toggle")!;
 const researchBtn = document.querySelector<HTMLButtonElement>("#research-btn")!;
 const clearChatBtn = document.querySelector<HTMLButtonElement>("#clear-chat")!;
+let cuaEnabled = false;
 
 function render(customMessage?: string) {
   mascot.setAttribute("state", currentState);
@@ -129,10 +132,77 @@ function render(customMessage?: string) {
   languageBtn.textContent = LANGUAGE_LABELS[currentLanguage];
   searchToggle.textContent = searchEnabled ? "Search: On" : "Search: Off";
   searchToggle.classList.toggle("is-on", searchEnabled);
+  cuaToggle.textContent = cuaEnabled ? "CUA: On" : "CUA: Off";
+  cuaToggle.classList.toggle("is-on", cuaEnabled);
   sendBtn.disabled = sending;
   researchBtn.disabled = sending;
   chatInput.disabled = sending;
   hintEl.textContent = `${activeShortcut} to toggle · Stop: Ctrl + Shift + Esc`;
+}
+
+function appendApprovalCard(call: { name: string; args: unknown }) {
+  const argsObj = (call.args ?? {}) as Record<string, unknown>;
+  let action: Record<string, unknown> | null = null;
+  let summary = "";
+
+  if (call.name === "open_app" && typeof argsObj.name === "string") {
+    action = { type: "open_app", name: argsObj.name };
+    summary = `Open app: ${argsObj.name}`;
+  } else if (call.name === "run_shell" && typeof argsObj.command === "string") {
+    action = { type: "run_shell", command: argsObj.command };
+    summary = `Run command: ${argsObj.command}`;
+  } else {
+    return;
+  }
+
+  const card = document.createElement("div");
+  card.className = "msg approval-card";
+  const meta = document.createElement("div");
+  meta.className = "msg-meta";
+  meta.textContent = "Approval required (CUA)";
+  const body = document.createElement("div");
+  body.className = "msg-text";
+  body.textContent = summary;
+
+  const actions = document.createElement("div");
+  actions.className = "approval-actions";
+  const approveBtn = document.createElement("button");
+  approveBtn.textContent = "Approve";
+  approveBtn.className = "primary";
+  const denyBtn = document.createElement("button");
+  denyBtn.textContent = "Deny";
+
+  const resolve = async (approved: boolean) => {
+    approveBtn.disabled = true;
+    denyBtn.disabled = true;
+    try {
+      const res = await invokeBackend<{ success: boolean; message: string }>(
+        "approve_cua_action",
+        { action, approved },
+      );
+      if (res) {
+        appendMessage(res.success ? "maya" : "error", res.message, "CUA");
+      }
+    } catch (err) {
+      appendMessage("error", String(err), "CUA");
+    }
+    card.remove();
+  };
+
+  approveBtn.addEventListener("click", () => {
+    void resolve(true);
+  });
+  denyBtn.addEventListener("click", () => {
+    void resolve(false);
+  });
+
+  actions.appendChild(approveBtn);
+  actions.appendChild(denyBtn);
+  card.appendChild(meta);
+  card.appendChild(body);
+  card.appendChild(actions);
+  chatLog.appendChild(card);
+  chatLog.scrollTop = chatLog.scrollHeight;
 }
 
 function appendMessage(
@@ -490,7 +560,10 @@ async function handleChatSubmit(event: SubmitEvent) {
       const badge = reply.guardrail_note
         ? `${reply.detected_language} · 🛡 ${reply.guardrail_note}`
         : reply.detected_language;
-      appendMessage("maya", reply.text || "(No text returned)", badge, reply.grounding_sources);
+      appendMessage("maya", reply.text || (reply.function_calls.length > 0 ? "Action requested below:" : "(No text returned)"), badge, reply.grounding_sources);
+      for (const call of reply.function_calls) {
+        appendApprovalCard(call);
+      }
       setTimeout(() => {
         if (!paused) {
           currentState = backgroundActive ? "working" : "idle";
@@ -645,6 +718,18 @@ researchBtn.addEventListener("click", () => {
 searchToggle.addEventListener("click", () => {
   searchEnabled = !searchEnabled;
   render();
+});
+cuaToggle.addEventListener("click", async () => {
+  const next = !cuaEnabled;
+  cuaEnabled = next;
+  render();
+  try {
+    await invokeBackend("toggle_cua_enabled", { enabled: next });
+  } catch (err) {
+    cuaEnabled = !next;
+    render();
+    console.error(err);
+  }
 });
 clearChatBtn.addEventListener("click", async () => {
   chatLog.innerHTML = "";
