@@ -1,3 +1,10 @@
+pub mod guardrails;
+
+pub use guardrails::{
+    detect_dangerous_command, is_sensitive_path, redact_secrets, sanitize_user_input,
+    validate_research_url, SanitizedInput, MAX_INPUT_CHARS,
+};
+
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};

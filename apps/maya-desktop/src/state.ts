@@ -35,6 +35,29 @@ export interface MayaChatReply {
   detected_language: string;
   grounding_sources: GroundingSource[];
   function_calls: Array<{ name: string; args: unknown }>;
+  guardrail_note?: string | null;
+}
+
+export interface ResearchItem {
+  title: string;
+  summary: string;
+  url: string;
+  source: string;
+  evidence: "preprint" | "repository";
+  published_or_updated?: string | null;
+}
+
+export interface ResearchBriefing {
+  topic: string;
+  items: ResearchItem[];
+  warnings: string[];
+}
+
+export interface MayaResearchReply {
+  topic: string;
+  summary: string;
+  briefing: ResearchBriefing;
+  detected_language: string;
 }
 
 export const LANGUAGE_CYCLE: LanguageMode[] = [
@@ -53,10 +76,10 @@ export const LANGUAGE_LABELS: Record<LanguageMode, string> = {
 
 export const STATUS_COPY: Record<MayaState, Record<LanguageMode, string>> = {
   idle: {
-    auto: "Maya is ready",
-    english: "Maya is ready",
-    tamil: "Maya தயாராக உள்ளது",
-    tanglish: "Maya ready-ah irukku",
+    auto: "Ready for Mahes",
+    english: "Ready for Mahes",
+    tamil: "Mahes, தயாராக உள்ளது",
+    tanglish: "Mahes, ready-ah irukku",
   },
   listening: {
     auto: "Listening...",
@@ -77,10 +100,10 @@ export const STATUS_COPY: Record<MayaState, Record<LanguageMode, string>> = {
     tanglish: "Pesuren...",
   },
   working: {
-    auto: "Background mode active",
-    english: "Background mode active",
-    tamil: "பின்னணி முறை இயங்குகிறது",
-    tanglish: "Background-la work aaguthu",
+    auto: "Working in background...",
+    english: "Working in background...",
+    tamil: "பின்னணியில் இயங்குகிறது...",
+    tanglish: "Background-la work aaguthu...",
   },
   celebrating: {
     auto: "Done!",

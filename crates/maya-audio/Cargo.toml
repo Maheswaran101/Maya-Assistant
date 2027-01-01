@@ -1,0 +1,10 @@
+[package]
+name = "maya-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "CPU-friendly VAD, adaptive noise suppression, and PCM16 helpers for Maya Assistant."
+
+[dependencies]
+serde.workspace = true

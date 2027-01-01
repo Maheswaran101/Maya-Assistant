@@ -1,0 +1,15 @@
+[package]
+name = "maya-research"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Fast bounded AI/ML deep research engine (arXiv + GitHub) with SSRF guardrails."
+
+[dependencies]
+maya-security = { path = "../maya-security" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

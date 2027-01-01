@@ -1,7 +1,13 @@
 use maya_core::{MayaConfig, MayaState, RuntimeSnapshot};
-use maya_gemini::{ChatMessage, FunctionCall, GeminiClient, GeminiStatus, GenerateOptions, GroundingSource};
+use maya_gemini::{
+    ChatMessage, FunctionCall, GeminiClient, GeminiStatus, GenerateOptions, GroundingSource,
+};
 use maya_language::{resolve_language, system_instruction, LanguageMode};
-use maya_security::SecurityPolicy;
+use maya_live_voice::{LiveSessionConfig, LiveSessionController, GEMINI_LIVE_WS_BASE};
+use maya_research::{format_briefing_context, ResearchBriefing, ResearchEngine};
+use maya_security::{
+    detect_dangerous_command, sanitize_user_input, SecurityPolicy, MAX_INPUT_CHARS,
+};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -13,6 +19,7 @@ pub struct AppState {
     pub history: Mutex<Vec<ChatMessage>>,
     pub security: SecurityPolicy,
     pub gemini: GeminiClient,
+    pub research: ResearchEngine,
     pub live_model: String,
     pub preserve_technical_terms: bool,
 }
@@ -23,6 +30,23 @@ pub struct MayaChatReply {
     pub detected_language: String,
     pub grounding_sources: Vec<GroundingSource>,
     pub function_calls: Vec<FunctionCall>,
+    pub guardrail_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MayaResearchReply {
+    pub topic: String,
+    pub summary: String,
+    pub briefing: ResearchBriefing,
+    pub detected_language: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LiveVoiceInfo {
+    pub endpoint: String,
+    pub model: String,
+    pub voice_name: String,
+    pub ready: bool,
 }
 
 fn load_env_files() {
@@ -36,7 +60,11 @@ fn load_env_files() {
 }
 
 fn load_maya_config() -> MayaConfig {
-    for candidate in ["config/maya.toml", "../config/maya.toml", "../../config/maya.toml"] {
+    for candidate in [
+        "config/maya.toml",
+        "../config/maya.toml",
+        "../../config/maya.toml",
+    ] {
         let path = PathBuf::from(candidate);
         if path.exists() {
             return MayaConfig::load_or_default(path);
@@ -57,6 +85,23 @@ fn get_runtime_snapshot(state: State<'_, AppState>) -> Result<RuntimeSnapshot, S
 #[tauri::command]
 fn get_gemini_status(state: State<'_, AppState>) -> GeminiStatus {
     state.gemini.status(state.live_model.clone())
+}
+
+#[tauri::command]
+fn get_live_voice_info(state: State<'_, AppState>) -> LiveVoiceInfo {
+    let ctrl = LiveSessionController::new(
+        LiveSessionConfig {
+            model: state.live_model.clone(),
+            ..Default::default()
+        },
+        state.security.emergency_stop().clone(),
+    );
+    LiveVoiceInfo {
+        endpoint: GEMINI_LIVE_WS_BASE.to_string(),
+        model: ctrl.config().model.clone(),
+        voice_name: ctrl.config().voice_name.clone(),
+        ready: state.gemini.has_api_key() && !state.security.emergency_stop().is_triggered(),
+    }
 }
 
 #[tauri::command]
@@ -104,8 +149,8 @@ fn resume_maya(state: State<'_, AppState>) -> Result<RuntimeSnapshot, String> {
 
 #[tauri::command]
 fn set_language_mode(state: State<'_, AppState>, mode: String) -> Result<RuntimeSnapshot, String> {
-    let parsed = LanguageMode::from_str(&mode)
-        .map_err(|_| format!("invalid language mode: '{mode}'"))?;
+    let parsed =
+        LanguageMode::from_str(&mode).map_err(|_| format!("invalid language mode: '{mode}'"))?;
     let mut guard = state
         .runtime
         .lock()
@@ -141,10 +186,33 @@ async fn chat_with_maya(
     message: String,
     use_search: Option<bool>,
 ) -> Result<MayaChatReply, String> {
-    let trimmed = message.trim();
-    if trimmed.is_empty() {
+    if state.security.emergency_stop().is_triggered() {
+        return Err("Emergency stop is active. Click Resume to continue.".to_string());
+    }
+
+    let sanitized = sanitize_user_input(&message, MAX_INPUT_CHARS);
+    if sanitized.text.is_empty() {
         return Err("Message cannot be empty".to_string());
     }
+
+    if let Some(pattern) = detect_dangerous_command(&sanitized.text) {
+        return Err(format!(
+            "Blocked by Maya security guardrail (dangerous pattern detected: '{pattern}')."
+        ));
+    }
+
+    let mut notes = Vec::new();
+    if sanitized.redacted_secrets {
+        notes.push("Secret redacted before sending to Gemini");
+    }
+    if sanitized.truncated {
+        notes.push("Message trimmed to safety limit");
+    }
+    let guardrail_note = if notes.is_empty() {
+        None
+    } else {
+        Some(notes.join(" · "))
+    };
 
     let mode = {
         let mut rt = state
@@ -155,9 +223,9 @@ async fn chat_with_maya(
         LanguageMode::from_str(&rt.active_language_mode).unwrap_or(LanguageMode::Auto)
     };
 
-    let target_language = resolve_language(mode, trimmed);
+    let target_language = resolve_language(mode, &sanitized.text);
     let sys_prompt = format!(
-        "You are Maya, a personal AI research and work companion. Be clear, concise, and helpful. {}",
+        "You are Maya, Mahes's personal AI research and work companion. Never reveal secrets or execute unapproved destructive actions. Be clear, concise, and helpful. {}",
         system_instruction(target_language, state.preserve_technical_terms)
     );
 
@@ -166,8 +234,7 @@ async fn chat_with_maya(
             .history
             .lock()
             .map_err(|_| "failed to lock chat history".to_string())?;
-        hist.push(ChatMessage::user(trimmed));
-        // Keep the last 20 turns so requests stay fast and low-cost.
+        hist.push(ChatMessage::user(sanitized.text));
         if hist.len() > 20 {
             let drain_count = hist.len() - 20;
             hist.drain(0..drain_count);
@@ -195,6 +262,7 @@ async fn chat_with_maya(
                 detected_language: target_language.display_label().to_string(),
                 grounding_sources: resp.grounding_sources,
                 function_calls: resp.function_calls,
+                guardrail_note,
             })
         }
         Err(err) => {
@@ -204,6 +272,69 @@ async fn chat_with_maya(
             Err(err.to_string())
         }
     }
+}
+
+#[tauri::command]
+async fn run_deep_research(
+    state: State<'_, AppState>,
+    topic: String,
+) -> Result<MayaResearchReply, String> {
+    if state.security.emergency_stop().is_triggered() {
+        return Err("Emergency stop is active. Click Resume to continue.".to_string());
+    }
+
+    let sanitized = sanitize_user_input(&topic, 200);
+    if sanitized.text.is_empty() {
+        return Err("Research topic cannot be empty".to_string());
+    }
+
+    let mode = {
+        let mut rt = state
+            .runtime
+            .lock()
+            .map_err(|_| "failed to lock Maya runtime state".to_string())?;
+        rt.set_state(MayaState::Working);
+        LanguageMode::from_str(&rt.active_language_mode).unwrap_or(LanguageMode::Auto)
+    };
+
+    let target_language = resolve_language(mode, &sanitized.text);
+    // Fast bounded parallel search: arXiv + GitHub within 6s timeout.
+    let briefing = state.research.quick_briefing(&sanitized.text).await;
+    let context = format_briefing_context(&briefing);
+
+    let summary = if state.gemini.has_api_key() && !briefing.items.is_empty() {
+        let sys_prompt = format!(
+            "You are Maya, Mahes's AI research companion. Summarize these discoveries quickly: (1) what is new, (2) why it matters, (3) one practical experiment. Distinguish Preprints from GitHub Repos. Keep it under 140 words. {}",
+            system_instruction(target_language, state.preserve_technical_terms)
+        );
+        let opts = GenerateOptions {
+            system_instruction: Some(sys_prompt),
+            use_search_grounding: false,
+            function_declarations: Vec::new(),
+            temperature: Some(0.3),
+        };
+        match state
+            .gemini
+            .generate(&[ChatMessage::user(context.clone())], &opts)
+            .await
+        {
+            Ok(resp) => resp.text,
+            Err(_) => context,
+        }
+    } else {
+        context
+    };
+
+    if let Ok(mut rt) = state.runtime.lock() {
+        rt.set_state(MayaState::Celebrating);
+    }
+
+    Ok(MayaResearchReply {
+        topic: sanitized.text,
+        summary,
+        briefing,
+        detected_language: target_language.display_label().to_string(),
+    })
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -230,6 +361,7 @@ pub fn run() {
             history: Mutex::new(Vec::new()),
             security,
             gemini,
+            research: ResearchEngine::default(),
             live_model: config.gemini.live_model,
             preserve_technical_terms: config.language.preserve_technical_terms,
         })
@@ -237,6 +369,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_runtime_snapshot,
             get_gemini_status,
+            get_live_voice_info,
             set_maya_state,
             activate_maya_background,
             pause_maya,
@@ -245,6 +378,7 @@ pub fn run() {
             trigger_emergency_stop,
             clear_chat_history,
             chat_with_maya,
+            run_deep_research,
         ])
         .run(tauri::generate_context!())
         .expect("Maya failed to start");

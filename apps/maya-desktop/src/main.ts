@@ -8,6 +8,7 @@ import {
   type GroundingSource,
   type LanguageMode,
   type MayaChatReply,
+  type MayaResearchReply,
   type MayaState,
   type RuntimeSnapshot,
 } from "./state";
@@ -22,6 +23,10 @@ let paused = false;
 let activeShortcut = "Ctrl+Space";
 let searchEnabled = false;
 let sending = false;
+let micActive = false;
+let micStream: MediaStream | null = null;
+let audioCtx: AudioContext | null = null;
+let vadTimer: number | null = null;
 
 const app = document.querySelector<HTMLDivElement>("#app")!;
 app.innerHTML = `
@@ -42,18 +47,23 @@ app.innerHTML = `
       <wobnimo-mascot id="mascot" character="mochi" state="idle"></wobnimo-mascot>
     </section>
 
-    <p class="status" id="status">Maya is ready</p>
+    <div class="vad-meter" id="vad-meter" aria-hidden="true">
+      <div class="vad-fill" id="vad-fill"></div>
+    </div>
+
+    <p class="status" id="status">Ready for Mahes</p>
 
     <section class="controls">
       <button id="activate" class="primary">Activate</button>
       <button id="pause">Pause</button>
-      <button id="language" class="wide">Auto (EN · தமிழ் · Ta)</button>
+      <button id="voice">Voice: Off</button>
+      <button id="language">Auto (EN · தமிழ் · Ta)</button>
     </section>
 
     <section class="chat-panel">
       <div class="chat-log" id="chat-log">
         <div class="msg maya-msg">
-          <div class="msg-text">Ask me anything in English, தமிழ், or Tanglish.</div>
+          <div class="msg-text">Hey Mahes — ask or speak in English, தமிழ், or Tanglish.</div>
         </div>
       </div>
 
@@ -61,14 +71,17 @@ app.innerHTML = `
         <input
           id="chat-input"
           type="text"
-          placeholder="Message Maya..."
+          placeholder="Message or research topic..."
           autocomplete="off"
         />
         <button type="submit" id="send-btn" class="primary">Send</button>
       </form>
 
       <div class="chat-meta">
-        <button type="button" id="search-toggle" class="chip">Search: Off</button>
+        <div class="chip-group">
+          <button type="button" id="search-toggle" class="chip">Search: Off</button>
+          <button type="button" id="research-btn" class="chip accent">Research</button>
+        </div>
         <button type="button" id="clear-chat" class="chip">Clear</button>
       </div>
     </section>
@@ -81,8 +94,11 @@ const mascot = document.querySelector("#mascot")!;
 const dot = document.querySelector<HTMLSpanElement>("#dot")!;
 const keyBadge = document.querySelector<HTMLSpanElement>("#key-badge")!;
 const statusEl = document.querySelector<HTMLParagraphElement>("#status")!;
+const vadMeter = document.querySelector<HTMLDivElement>("#vad-meter")!;
+const vadFill = document.querySelector<HTMLDivElement>("#vad-fill")!;
 const activateBtn = document.querySelector<HTMLButtonElement>("#activate")!;
 const pauseBtn = document.querySelector<HTMLButtonElement>("#pause")!;
+const voiceBtn = document.querySelector<HTMLButtonElement>("#voice")!;
 const languageBtn = document.querySelector<HTMLButtonElement>("#language")!;
 const stopBtn = document.querySelector<HTMLButtonElement>("#stop")!;
 const hideBtn = document.querySelector<HTMLButtonElement>("#hide")!;
@@ -92,6 +108,7 @@ const chatForm = document.querySelector<HTMLFormElement>("#chat-form")!;
 const chatInput = document.querySelector<HTMLInputElement>("#chat-input")!;
 const sendBtn = document.querySelector<HTMLButtonElement>("#send-btn")!;
 const searchToggle = document.querySelector<HTMLButtonElement>("#search-toggle")!;
+const researchBtn = document.querySelector<HTMLButtonElement>("#research-btn")!;
 const clearChatBtn = document.querySelector<HTMLButtonElement>("#clear-chat")!;
 
 function render(customMessage?: string) {
@@ -102,10 +119,14 @@ function render(customMessage?: string) {
   activateBtn.textContent = backgroundActive ? "Active" : "Activate";
   activateBtn.classList.toggle("is-active", backgroundActive);
   pauseBtn.textContent = paused ? "Resume" : "Pause";
+  voiceBtn.textContent = micActive ? "Voice: On" : "Voice: Off";
+  voiceBtn.classList.toggle("is-active", micActive);
+  vadMeter.classList.toggle("is-visible", micActive);
   languageBtn.textContent = LANGUAGE_LABELS[currentLanguage];
   searchToggle.textContent = searchEnabled ? "Search: On" : "Search: Off";
   searchToggle.classList.toggle("is-on", searchEnabled);
   sendBtn.disabled = sending;
+  researchBtn.disabled = sending;
   chatInput.disabled = sending;
   hintEl.textContent = `${activeShortcut} to toggle · Stop: Ctrl + Shift + Esc`;
 }
@@ -134,7 +155,7 @@ function appendMessage(
   if (sources && sources.length > 0) {
     const list = document.createElement("div");
     list.className = "msg-sources";
-    for (const src of sources.slice(0, 3)) {
+    for (const src of sources.slice(0, 4)) {
       const link = document.createElement("a");
       link.href = src.uri;
       link.target = "_blank";
@@ -180,8 +201,82 @@ function applyGeminiStatus(status: GeminiStatus | null) {
     ? "key-badge ok"
     : "key-badge warn";
   keyBadge.title = status.api_key_configured
-    ? `Connected model: ${status.text_model} (Live: ${status.live_model})`
+    ? `Connected: ${status.text_model} · Live: ${status.live_model}`
     : "Set GEMINI_API_KEY in .env and restart Maya";
+}
+
+function stopVoiceCapture() {
+  if (vadTimer !== null) {
+    window.clearInterval(vadTimer);
+    vadTimer = null;
+  }
+  if (micStream) {
+    for (const track of micStream.getTracks()) {
+      track.stop();
+    }
+    micStream = null;
+  }
+  if (audioCtx) {
+    void audioCtx.close();
+    audioCtx = null;
+  }
+  micActive = false;
+  vadFill.style.width = "0%";
+}
+
+async function toggleVoiceCapture() {
+  if (micActive) {
+    stopVoiceCapture();
+    currentState = backgroundActive ? "working" : paused ? "sleeping" : "idle";
+    render();
+    return;
+  }
+
+  try {
+    // Hardware/browser noise cancellation + echo cancellation + AGC (CPU-friendly).
+    micStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        channelCount: 1,
+      },
+    });
+    audioCtx = new AudioContext();
+    const source = audioCtx.createMediaStreamSource(micStream);
+    const analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 512;
+    source.connect(analyser);
+
+    const data = new Float32Array(analyser.fftSize);
+    micActive = true;
+    currentState = "listening";
+    render();
+
+    vadTimer = window.setInterval(() => {
+      analyser.getFloatTimeDomainData(data);
+      let sum = 0;
+      for (let i = 0; i < data.length; i++) {
+        sum += data[i] * data[i];
+      }
+      const rms = Math.sqrt(sum / data.length);
+      const pct = Math.min(100, Math.round(rms * 420));
+      vadFill.style.width = `${pct}%`;
+
+      if (!sending && !paused) {
+        const next: MayaState = rms >= 0.025 ? "listening" : backgroundActive ? "working" : "idle";
+        if (currentState !== next) {
+          currentState = next;
+          render();
+        }
+      }
+    }, 60);
+  } catch (err) {
+    stopVoiceCapture();
+    currentState = "error";
+    render("Mic permission denied");
+    appendMessage("error", `Microphone unavailable: ${String(err)}`);
+  }
 }
 
 async function handleActivate() {
@@ -227,6 +322,7 @@ async function handlePauseToggle() {
       render();
       applySnapshot(await invokeBackend<RuntimeSnapshot>("resume_maya"));
     } else {
+      stopVoiceCapture();
       paused = true;
       backgroundActive = false;
       currentState = "sleeping";
@@ -249,6 +345,7 @@ async function handleLanguageCycle() {
 }
 
 async function handleEmergencyStop() {
+  stopVoiceCapture();
   paused = true;
   backgroundActive = false;
   currentState = "sleeping";
@@ -289,12 +386,10 @@ async function handleChatSubmit(event: SubmitEvent) {
     if (reply) {
       currentState = "speaking";
       render();
-      appendMessage(
-        "maya",
-        reply.text || "(No text returned)",
-        reply.detected_language,
-        reply.grounding_sources,
-      );
+      const badge = reply.guardrail_note
+        ? `${reply.detected_language} · 🛡 ${reply.guardrail_note}`
+        : reply.detected_language;
+      appendMessage("maya", reply.text || "(No text returned)", badge, reply.grounding_sources);
       setTimeout(() => {
         if (!paused) {
           currentState = backgroundActive ? "working" : "idle";
@@ -304,12 +399,66 @@ async function handleChatSubmit(event: SubmitEvent) {
     }
   } catch (err) {
     currentState = "error";
-    render("Gemini request failed");
+    render("Request blocked or failed");
     appendMessage("error", String(err));
   } finally {
     sending = false;
     render();
     chatInput.focus();
+  }
+}
+
+async function handleQuickResearch() {
+  const topic = chatInput.value.trim() || "LLM inference efficiency";
+  if (sending) return;
+
+  chatInput.value = "";
+  appendMessage("user", `Deep research: ${topic}`);
+
+  if (!isTauri) {
+    appendMessage(
+      "maya",
+      "Run `npm run tauri dev` to run fast live arXiv + GitHub research.",
+      "Preview",
+    );
+    return;
+  }
+
+  sending = true;
+  currentState = "working";
+  render("Researching arXiv + GitHub...");
+
+  try {
+    const reply = await invokeBackend<MayaResearchReply>("run_deep_research", {
+      topic,
+    });
+    if (reply) {
+      currentState = "celebrating";
+      render();
+      const sources: GroundingSource[] = reply.briefing.items.map((item) => ({
+        title: `${item.evidence === "preprint" ? "arXiv" : "GH"}: ${item.title}`,
+        uri: item.url,
+      }));
+      appendMessage(
+        "maya",
+        reply.summary,
+        `${reply.detected_language} · Fast Research`,
+        sources,
+      );
+      setTimeout(() => {
+        if (!paused) {
+          currentState = backgroundActive ? "working" : "idle";
+          render();
+        }
+      }, 1500);
+    }
+  } catch (err) {
+    currentState = "error";
+    render("Research failed");
+    appendMessage("error", String(err));
+  } finally {
+    sending = false;
+    render();
   }
 }
 
@@ -366,16 +515,22 @@ async function setupTauriWindow() {
 
 activateBtn.addEventListener("click", handleActivate);
 pauseBtn.addEventListener("click", handlePauseToggle);
+voiceBtn.addEventListener("click", () => {
+  void toggleVoiceCapture();
+});
 languageBtn.addEventListener("click", handleLanguageCycle);
 stopBtn.addEventListener("click", handleEmergencyStop);
 chatForm.addEventListener("submit", handleChatSubmit);
+researchBtn.addEventListener("click", () => {
+  void handleQuickResearch();
+});
 searchToggle.addEventListener("click", () => {
   searchEnabled = !searchEnabled;
   render();
 });
 clearChatBtn.addEventListener("click", async () => {
   chatLog.innerHTML = "";
-  appendMessage("maya", "Chat cleared. Ask anything in EN, தமிழ், or Tanglish.");
+  appendMessage("maya", "Cleared. Ready whenever you are, Mahes.");
   try {
     await invokeBackend("clear_chat_history");
   } catch (err) {
