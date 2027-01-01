@@ -17,6 +17,8 @@ tauri = { version = "2", features = [] }
 tauri-plugin-global-shortcut = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+dotenvy = "0.15"
 maya-core = { path = "../../../crates/maya-core" }
 maya-security = { path = "../../../crates/maya-security" }
 maya-language = { path = "../../../crates/maya-language" }
+maya-gemini = { path = "../../../crates/maya-gemini" }

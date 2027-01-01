@@ -4,6 +4,7 @@ members = [
     "crates/maya-core",
     "crates/maya-security",
     "crates/maya-language",
+    "crates/maya-gemini",
 ]
 # Tauri desktop crate is excluded from the root workspace so headless Linux/CI
 # environments can run `cargo test` without WebKit2GTK system libraries.
@@ -23,3 +24,5 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
 thiserror = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

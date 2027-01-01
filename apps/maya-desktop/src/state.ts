@@ -19,6 +19,24 @@ export interface RuntimeSnapshot {
   global_shortcut: string;
 }
 
+export interface GeminiStatus {
+  api_key_configured: boolean;
+  text_model: string;
+  live_model: string;
+}
+
+export interface GroundingSource {
+  title: string;
+  uri: string;
+}
+
+export interface MayaChatReply {
+  text: string;
+  detected_language: string;
+  grounding_sources: GroundingSource[];
+  function_calls: Array<{ name: string; args: unknown }>;
+}
+
 export const LANGUAGE_CYCLE: LanguageMode[] = [
   "auto",
   "english",
