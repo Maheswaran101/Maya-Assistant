@@ -28,3 +28,5 @@ maya-memory = { path = "../../../crates/maya-memory" }
 maya-graph = { path = "../../../crates/maya-graph" }
 maya-observer = { path = "../../../crates/maya-observer" }
 maya-cua = { path = "../../../crates/maya-cua" }
+maya-scheduler = { path = "../../../crates/maya-scheduler" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }

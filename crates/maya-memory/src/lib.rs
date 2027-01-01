@@ -156,6 +156,108 @@ impl HindsightClient {
             .unwrap_or_default();
         Ok(items)
     }
+
+    /// Recalls relevant memories across core banks and formats a concise prompt block.
+    /// Returns an empty string gracefully when Hindsight is unreachable.
+    pub async fn recall_context_block(&self, query: &str, per_bank: usize) -> String {
+        let banks = [
+            MemoryCategory::Projects,
+            MemoryCategory::Struggles,
+            MemoryCategory::Knowledge,
+            MemoryCategory::Research,
+        ];
+        let mut lines = Vec::new();
+        for bank in banks {
+            if let Ok(items) = self.recall(bank, query, per_bank).await {
+                for item in items {
+                    let trimmed = item.trim();
+                    if !trimmed.is_empty() {
+                        lines.push(format!("[{}] {}", bank.bank_id(), trimmed));
+                    }
+                }
+            }
+        }
+        if lines.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "Relevant long-term memories from previous sessions:\n{}\n",
+                lines.join("\n")
+            )
+        }
+    }
+}
+
+/// Filters out trivial one-word greetings so long-term memory stays high signal.
+pub fn should_retain_conversation(user_text: &str, reply_text: &str) -> bool {
+    let u = user_text.trim();
+    let r = reply_text.trim();
+    if u.chars().count() < 12 || r.is_empty() {
+        return false;
+    }
+    !matches!(
+        u.to_ascii_lowercase().as_str(),
+        "hi" | "hello" | "hey" | "ok" | "okay" | "thanks" | "thank you" | "bye" | "test"
+    )
+}
+
+/// Classifies a conversation turn into the most appropriate Hindsight memory bank.
+pub fn classify_memory_category(text: &str) -> MemoryCategory {
+    let lower = text.to_ascii_lowercase();
+    let struggle_terms = [
+        "error",
+        "bug",
+        "fail",
+        "failing",
+        "stuck",
+        "struggle",
+        "crash",
+        "oom",
+        "memory",
+        "exception",
+        "panic",
+        "puriyala",
+        "thappu",
+        "not working",
+    ];
+    if struggle_terms.iter().any(|t| lower.contains(t)) {
+        return MemoryCategory::Struggles;
+    }
+
+    let research_terms = [
+        "paper",
+        "arxiv",
+        "benchmark",
+        "model",
+        "huggingface",
+        "transformer",
+        "attention",
+        "llm",
+        "research",
+        "inference",
+    ];
+    if research_terms.iter().any(|t| lower.contains(t)) {
+        return MemoryCategory::Research;
+    }
+
+    let project_terms = [
+        "architecture",
+        "decision",
+        "repo",
+        "crate",
+        "docker",
+        "tauri",
+        "roadmap",
+        "phase",
+        "build",
+        "deploy",
+        "project",
+    ];
+    if project_terms.iter().any(|t| lower.contains(t)) {
+        return MemoryCategory::Projects;
+    }
+
+    MemoryCategory::Knowledge
 }
 
 #[cfg(test)]
@@ -183,9 +285,39 @@ mod tests {
         assert!(text.contains("[REDACTED_SECRET]"));
     }
 
+    #[test]
+    fn classifies_struggles_research_projects_and_knowledge() {
+        assert_eq!(
+            classify_memory_category("My GPU training run keeps failing with OOM error"),
+            MemoryCategory::Struggles
+        );
+        assert_eq!(
+            classify_memory_category("Found a new arXiv paper on transformer attention"),
+            MemoryCategory::Research
+        );
+        assert_eq!(
+            classify_memory_category("Architecture decision: use Tauri and Docker"),
+            MemoryCategory::Projects
+        );
+        assert_eq!(
+            classify_memory_category("Gradient descent updates parameters iteratively"),
+            MemoryCategory::Knowledge
+        );
+    }
+
+    #[test]
+    fn skips_trivial_messages_for_retention() {
+        assert!(!should_retain_conversation("hi", "Hello Mahes!"));
+        assert!(should_retain_conversation(
+            "Explain attention mechanisms in transformers",
+            "Attention weighs token relevance."
+        ));
+    }
+
     #[tokio::test]
     async fn health_check_returns_false_when_server_not_running() {
         let client = HindsightClient::new("http://127.0.0.1:19999");
         assert!(!client.health_check().await);
+        assert!(client.recall_context_block("maya", 2).await.is_empty());
     }
 }

@@ -9,3 +9,4 @@ description = "Privacy-safe approved-project work observer and recurring-error i
 [dependencies]
 maya-security = { path = "../maya-security" }
 serde.workspace = true
+serde_json.workspace = true

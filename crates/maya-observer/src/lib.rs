@@ -1,6 +1,7 @@
 use maya_security::{is_sensitive_path, redact_secrets, SecurityPolicy};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -34,7 +35,7 @@ pub struct WorkInsight {
 }
 
 /// Event-driven, privacy-safe work observer keeping only approved, non-sensitive events.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkObserver {
     events: Vec<WorkEvent>,
 }
@@ -48,6 +49,30 @@ impl WorkObserver {
         self.events.len()
     }
 
+    pub fn load_or_new(path: impl AsRef<Path>) -> Self {
+        let target = path.as_ref();
+        if target.exists() {
+            fs::read_to_string(target)
+                .ok()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default()
+        } else {
+            Self::new()
+        }
+    }
+
+    pub fn save_json(&self, path: impl AsRef<Path>) -> Result<(), std::io::Error> {
+        let target = path.as_ref();
+        if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        fs::write(target, json)
+    }
+
     /// Records an event only if its path (when present) is approved and non-sensitive.
     pub fn record(&mut self, mut event: WorkEvent, policy: &SecurityPolicy) -> bool {
         if let Some(ref p) = event.path {
@@ -59,6 +84,11 @@ impl WorkObserver {
         let (safe_detail, _) = redact_secrets(&event.detail);
         event.detail = safe_detail;
         self.events.push(event);
+        // Cap retained event log to the most recent 500 entries to keep memory bounded.
+        if self.events.len() > 500 {
+            let drain = self.events.len() - 500;
+            self.events.drain(0..drain);
+        }
         true
     }
 

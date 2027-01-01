@@ -12,6 +12,7 @@ members = [
     "crates/maya-graph",
     "crates/maya-observer",
     "crates/maya-cua",
+    "crates/maya-scheduler",
 ]
 # Tauri desktop crate is excluded from the root workspace so headless Linux/CI
 # environments can run `cargo test` without WebKit2GTK system libraries.

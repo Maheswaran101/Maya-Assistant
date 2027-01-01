@@ -1,28 +1,41 @@
 use maya_core::{MayaConfig, MayaState, RuntimeSnapshot};
+use maya_cua::{DryRunCuaDriver, GuardedCuaExecutor};
 use maya_gemini::{
     ChatMessage, FunctionCall, GeminiClient, GeminiStatus, GenerateOptions, GroundingSource,
 };
-use maya_language::{resolve_language, system_instruction, LanguageMode};
-use maya_cua::{DryRunCuaDriver, GuardedCuaExecutor};
 use maya_graph::{GraphifyCli, ResearchGraph};
+use maya_language::{resolve_language, system_instruction, LanguageMode};
 use maya_live_voice::{LiveSessionConfig, LiveSessionController, GEMINI_LIVE_WS_BASE};
-use maya_memory::HindsightClient;
-use maya_observer::{WorkInsight, WorkObserver};
-use maya_research::{format_briefing_context, ResearchBriefing, ResearchEngine};
+use maya_memory::{
+    classify_memory_category, should_retain_conversation, HindsightClient, MemoryCategory,
+    MemoryRecord,
+};
+use maya_observer::{WorkEvent, WorkInsight, WorkObserver};
+use maya_research::{format_briefing_context, EvidenceKind, ResearchBriefing, ResearchEngine};
+use maya_scheduler::{GitChangeTracker, SchedulerHandle};
 use maya_security::{
     detect_dangerous_command, sanitize_user_input, SecurityPolicy, MAX_INPUT_CHARS,
 };
 use serde::Serialize;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tauri::{Manager, PhysicalPosition, State};
+use tokio::sync::mpsc;
+
+const GRAPH_DATA_FILE: &str = "data/research_graph.json";
+const OBSERVER_DATA_FILE: &str = "data/work_events.json";
 
 pub struct AppState {
     pub runtime: Mutex<RuntimeSnapshot>,
     pub history: Mutex<Vec<ChatMessage>>,
-    pub graph: Mutex<ResearchGraph>,
-    pub observer: Mutex<WorkObserver>,
+    pub graph: Arc<Mutex<ResearchGraph>>,
+    pub observer: Arc<Mutex<WorkObserver>>,
+    pub scheduler: Mutex<SchedulerHandle>,
+    pub approved_folders: Vec<PathBuf>,
+    pub research_topics: Vec<String>,
+    pub research_interval_minutes: u64,
     pub security: SecurityPolicy,
     pub gemini: GeminiClient,
     pub research: ResearchEngine,
@@ -40,6 +53,7 @@ pub struct MayaChatReply {
     pub grounding_sources: Vec<GroundingSource>,
     pub function_calls: Vec<FunctionCall>,
     pub guardrail_note: Option<String>,
+    pub recalled_memory: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -56,6 +70,18 @@ pub struct LiveVoiceInfo {
     pub model: String,
     pub voice_name: String,
     pub ready: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SubsystemStatus {
+    pub hindsight_reachable: bool,
+    pub hindsight_url: String,
+    pub graphify_installed: bool,
+    pub research_graph_nodes: usize,
+    pub observed_events: usize,
+    pub scheduler_running: bool,
+    pub cua_driver: String,
+    pub cua_enabled: bool,
 }
 
 fn load_env_files() {
@@ -80,6 +106,25 @@ fn load_maya_config() -> MayaConfig {
         }
     }
     MayaConfig::default()
+}
+
+fn persist_briefing_to_graph(
+    graph_arc: &Arc<Mutex<ResearchGraph>>,
+    briefing: &ResearchBriefing,
+) {
+    if let Ok(mut graph) = graph_arc.lock() {
+        for item in &briefing.items {
+            graph.record_research_discovery(
+                &briefing.topic,
+                &item.title,
+                &item.summary,
+                &item.url,
+                item.evidence == EvidenceKind::Preprint,
+                item.published_or_updated.as_deref().unwrap_or("unknown"),
+            );
+        }
+        let _ = graph.save_json(GRAPH_DATA_FILE);
+    }
 }
 
 #[tauri::command]
@@ -114,6 +159,38 @@ fn get_live_voice_info(state: State<'_, AppState>) -> LiveVoiceInfo {
 }
 
 #[tauri::command]
+async fn get_subsystem_status(state: State<'_, AppState>) -> Result<SubsystemStatus, String> {
+    let hindsight_reachable = state.memory.health_check().await;
+    let research_graph_nodes = state.graph.lock().map(|g| g.node_count()).unwrap_or(0);
+    let observed_events = state.observer.lock().map(|o| o.event_count()).unwrap_or(0);
+    let scheduler_running = state
+        .scheduler
+        .lock()
+        .map(|s| s.is_running())
+        .unwrap_or(false);
+
+    Ok(SubsystemStatus {
+        hindsight_reachable,
+        hindsight_url: state.memory.base_url().to_string(),
+        graphify_installed: state.graphify.is_installed(),
+        research_graph_nodes,
+        observed_events,
+        scheduler_running,
+        cua_driver: state.cua.driver_name().to_string(),
+        cua_enabled: state.security.cua_enabled,
+    })
+}
+
+#[tauri::command]
+fn get_work_insights(state: State<'_, AppState>) -> Result<Vec<WorkInsight>, String> {
+    let obs = state
+        .observer
+        .lock()
+        .map_err(|_| "failed to lock work observer".to_string())?;
+    Ok(obs.analyze_insights(2))
+}
+
+#[tauri::command]
 fn set_maya_state(state: State<'_, AppState>, next: String) -> Result<RuntimeSnapshot, String> {
     let parsed = MayaState::from_str(&next).map_err(|e| e.to_string())?;
     let mut guard = state
@@ -127,6 +204,92 @@ fn set_maya_state(state: State<'_, AppState>, next: String) -> Result<RuntimeSna
 #[tauri::command]
 fn activate_maya_background(state: State<'_, AppState>) -> Result<RuntimeSnapshot, String> {
     state.security.emergency_stop().reset();
+
+    // Start event-driven watcher + periodic Git & research scheduler.
+    let (evt_tx, mut evt_rx) = mpsc::unbounded_channel::<WorkEvent>();
+    let mut stop_rx = {
+        let mut sched = state
+            .scheduler
+            .lock()
+            .map_err(|_| "failed to lock scheduler".to_string())?;
+        if !state.approved_folders.is_empty() {
+            let _ = sched.start_folder_watcher(&state.approved_folders, evt_tx.clone());
+        }
+        sched.mark_running()
+    };
+
+    let obs_arc = Arc::clone(&state.observer);
+    let policy = state.security.clone();
+    let approved_folders = state.approved_folders.clone();
+    let graph_arc = Arc::clone(&state.graph);
+    let research_client = state.research.clone();
+    let memory_client = state.memory.clone();
+    let topics = state.research_topics.clone();
+    let interval_mins = state.research_interval_minutes.max(15);
+
+    tauri::async_runtime::spawn(async move {
+        let mut git_tracker = GitChangeTracker::new();
+        let mut git_tick = tokio::time::interval(Duration::from_secs(30));
+        let mut research_tick = tokio::time::interval(Duration::from_secs(interval_mins * 60));
+        let mut topic_idx = 0usize;
+
+        // Skip immediate first fire on research so startup stays lightweight.
+        research_tick.tick().await;
+
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                maybe_evt = evt_rx.recv() => {
+                    if let Some(evt) = maybe_evt {
+                        if let Ok(mut obs) = obs_arc.lock() {
+                            if obs.record(evt, &policy) {
+                                let _ = obs.save_json(OBSERVER_DATA_FILE);
+                            }
+                        }
+                    }
+                }
+                _ = git_tick.tick() => {
+                    for folder in &approved_folders {
+                        if let Some(evt) = git_tracker.check_repo(folder) {
+                            if let Ok(mut obs) = obs_arc.lock() {
+                                if obs.record(evt.clone(), &policy) {
+                                    let _ = obs.save_json(OBSERVER_DATA_FILE);
+                                }
+                            }
+                            let mem = memory_client.clone();
+                            tokio::spawn(async move {
+                                let _ = mem.retain(&MemoryRecord {
+                                    category: MemoryCategory::Projects,
+                                    content: format!("[{}] {}", evt.project, evt.detail),
+                                    source: "maya-scheduler:git".to_string(),
+                                }).await;
+                            });
+                        }
+                    }
+                }
+                _ = research_tick.tick() => {
+                    if let Some(topic) = topics.get(topic_idx % topics.len().max(1)).cloned() {
+                        topic_idx = topic_idx.wrapping_add(1);
+                        let briefing = research_client.quick_briefing(&topic).await;
+                        if !briefing.items.is_empty() {
+                            persist_briefing_to_graph(&graph_arc, &briefing);
+                            let summary = format_briefing_context(&briefing);
+                            let _ = memory_client.retain(&MemoryRecord {
+                                category: MemoryCategory::Research,
+                                content: summary,
+                                source: "maya-scheduler:research".to_string(),
+                            }).await;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
     let mut guard = state
         .runtime
         .lock()
@@ -137,6 +300,9 @@ fn activate_maya_background(state: State<'_, AppState>) -> Result<RuntimeSnapsho
 
 #[tauri::command]
 fn pause_maya(state: State<'_, AppState>) -> Result<RuntimeSnapshot, String> {
+    if let Ok(mut sched) = state.scheduler.lock() {
+        sched.stop();
+    }
     let mut guard = state
         .runtime
         .lock()
@@ -171,6 +337,9 @@ fn set_language_mode(state: State<'_, AppState>, mode: String) -> Result<Runtime
 #[tauri::command]
 fn trigger_emergency_stop(state: State<'_, AppState>) -> Result<RuntimeSnapshot, String> {
     state.security.emergency_stop().trigger();
+    if let Ok(mut sched) = state.scheduler.lock() {
+        sched.stop();
+    }
     let mut guard = state
         .runtime
         .lock()
@@ -232,10 +401,22 @@ async fn chat_with_maya(
         LanguageMode::from_str(&rt.active_language_mode).unwrap_or(LanguageMode::Auto)
     };
 
+    // Recall relevant long-term memories from Hindsight before calling Gemini.
+    let memory_context = state
+        .memory
+        .recall_context_block(&sanitized.text, 2)
+        .await;
+    let recalled_memory = !memory_context.is_empty();
+
     let target_language = resolve_language(mode, &sanitized.text);
     let sys_prompt = format!(
-        "You are Maya, Mahes's personal AI research and work companion. Never reveal secrets or execute unapproved destructive actions. Be clear, concise, and helpful. {}",
-        system_instruction(target_language, state.preserve_technical_terms)
+        "You are Maya, Mahes's personal AI research and work companion. Never reveal secrets or execute unapproved destructive actions. Be clear, concise, and helpful. {}{}",
+        system_instruction(target_language, state.preserve_technical_terms),
+        if recalled_memory {
+            format!("\n{memory_context}")
+        } else {
+            String::new()
+        }
     );
 
     let messages = {
@@ -243,7 +424,7 @@ async fn chat_with_maya(
             .history
             .lock()
             .map_err(|_| "failed to lock chat history".to_string())?;
-        hist.push(ChatMessage::user(sanitized.text));
+        hist.push(ChatMessage::user(sanitized.text.clone()));
         if hist.len() > 20 {
             let drain_count = hist.len() - 20;
             hist.drain(0..drain_count);
@@ -266,12 +447,30 @@ async fn chat_with_maya(
             if let Ok(mut rt) = state.runtime.lock() {
                 rt.set_state(MayaState::Speaking);
             }
+
+            // Retain useful conversation turns asynchronously without slowing down the reply.
+            if should_retain_conversation(&sanitized.text, &resp.text) {
+                let category = classify_memory_category(&sanitized.text);
+                let content = format!("Mahes: {}\nMaya: {}", sanitized.text, resp.text);
+                let mem = state.memory.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = mem
+                        .retain(&MemoryRecord {
+                            category,
+                            content,
+                            source: "maya-desktop:chat".to_string(),
+                        })
+                        .await;
+                });
+            }
+
             Ok(MayaChatReply {
                 text: resp.text,
                 detected_language: target_language.display_label().to_string(),
                 grounding_sources: resp.grounding_sources,
                 function_calls: resp.function_calls,
                 guardrail_note,
+                recalled_memory,
             })
         }
         Err(err) => {
@@ -311,6 +510,22 @@ async fn run_deep_research(
     let briefing = state.research.quick_briefing(&sanitized.text).await;
     let context = format_briefing_context(&briefing);
 
+    // Persist discoveries into ResearchGraph and Hindsight asynchronously.
+    if !briefing.items.is_empty() {
+        persist_briefing_to_graph(&state.graph, &briefing);
+        let mem = state.memory.clone();
+        let mem_content = context.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = mem
+                .retain(&MemoryRecord {
+                    category: MemoryCategory::Research,
+                    content: mem_content,
+                    source: "maya-desktop:research".to_string(),
+                })
+                .await;
+        });
+    }
+
     let summary = if state.gemini.has_api_key() && !briefing.items.is_empty() {
         let sys_prompt = format!(
             "You are Maya, Mahes's AI research companion. Summarize these discoveries quickly: (1) what is new, (2) why it matters, (3) one practical experiment. Distinguish Preprints from GitHub Repos. Keep it under 140 words. {}",
@@ -346,43 +561,6 @@ async fn run_deep_research(
     })
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct SubsystemStatus {
-    pub hindsight_reachable: bool,
-    pub hindsight_url: String,
-    pub graphify_installed: bool,
-    pub research_graph_nodes: usize,
-    pub observed_events: usize,
-    pub cua_driver: String,
-    pub cua_enabled: bool,
-}
-
-#[tauri::command]
-async fn get_subsystem_status(state: State<'_, AppState>) -> Result<SubsystemStatus, String> {
-    let hindsight_reachable = state.memory.health_check().await;
-    let research_graph_nodes = state.graph.lock().map(|g| g.node_count()).unwrap_or(0);
-    let observed_events = state.observer.lock().map(|o| o.event_count()).unwrap_or(0);
-
-    Ok(SubsystemStatus {
-        hindsight_reachable,
-        hindsight_url: state.memory.base_url().to_string(),
-        graphify_installed: state.graphify.is_installed(),
-        research_graph_nodes,
-        observed_events,
-        cua_driver: state.cua.driver_name().to_string(),
-        cua_enabled: state.security.cua_enabled,
-    })
-}
-
-#[tauri::command]
-fn get_work_insights(state: State<'_, AppState>) -> Result<Vec<WorkInsight>, String> {
-    let obs = state
-        .observer
-        .lock()
-        .map_err(|_| "failed to lock work observer".to_string())?;
-    Ok(obs.analyze_insights(2))
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     load_env_files();
@@ -396,7 +574,7 @@ pub fn run() {
     let security = SecurityPolicy::new(
         config.security.require_approval_for_consequential_actions,
         config.security.cua_enabled_by_default,
-        approved_folders,
+        approved_folders.clone(),
     );
     let runtime = RuntimeSnapshot::from_config(&config);
     let gemini = GeminiClient::from_env(config.gemini.text_model, config.gemini.api_key_env);
@@ -404,13 +582,19 @@ pub fn run() {
     let graphify = GraphifyCli::new(
         std::env::var("GRAPHIFY_BIN").unwrap_or_else(|_| "graphify".to_string()),
     );
+    let graph = Arc::new(Mutex::new(ResearchGraph::load_or_new(GRAPH_DATA_FILE)));
+    let observer = Arc::new(Mutex::new(WorkObserver::load_or_new(OBSERVER_DATA_FILE)));
 
     tauri::Builder::default()
         .manage(AppState {
             runtime: Mutex::new(runtime),
             history: Mutex::new(Vec::new()),
-            graph: Mutex::new(ResearchGraph::new()),
-            observer: Mutex::new(WorkObserver::new()),
+            graph,
+            observer,
+            scheduler: Mutex::new(SchedulerHandle::new()),
+            approved_folders,
+            research_topics: config.research.topics,
+            research_interval_minutes: config.research.interval_minutes,
             security,
             gemini,
             research: ResearchEngine::default(),

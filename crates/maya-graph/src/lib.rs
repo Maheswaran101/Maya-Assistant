@@ -94,8 +94,14 @@ impl ResearchGraph {
     }
 
     pub fn save_json(&self, path: impl AsRef<Path>) -> Result<(), GraphError> {
+        let target = path.as_ref();
+        if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
         let json = serde_json::to_string_pretty(self)?;
-        fs::write(path, json)?;
+        fs::write(target, json)?;
         Ok(())
     }
 
@@ -103,6 +109,98 @@ impl ResearchGraph {
         let raw = fs::read_to_string(path)?;
         Ok(serde_json::from_str(&raw)?)
     }
+
+    pub fn load_or_new(path: impl AsRef<Path>) -> Self {
+        let target = path.as_ref();
+        if target.exists() {
+            Self::load_json(target).unwrap_or_default()
+        } else {
+            Self::new()
+        }
+    }
+
+    /// Connects a research discovery (`paper`/`model`) to a `concept` and `project:maya`.
+    pub fn record_research_discovery(
+        &mut self,
+        topic: &str,
+        title: &str,
+        summary: &str,
+        source_url: &str,
+        is_paper: bool,
+        date: &str,
+    ) {
+        let concept_id = format!("concept:{}", slugify(topic));
+        let item_prefix = if is_paper { "paper" } else { "repo" };
+        let item_id = format!("{item_prefix}:{}", slugify(title));
+        let project_id = "project:maya".to_string();
+
+        self.upsert_node(KnowledgeNode {
+            id: concept_id.clone(),
+            kind: NodeKind::Concept,
+            label: topic.trim().to_string(),
+            summary: format!("Research topic tracked by Maya: {}", topic.trim()),
+        });
+        self.upsert_node(KnowledgeNode {
+            id: item_id.clone(),
+            kind: if is_paper {
+                NodeKind::Paper
+            } else {
+                NodeKind::Framework
+            },
+            label: title.trim().to_string(),
+            summary: summary.trim().to_string(),
+        });
+        self.upsert_node(KnowledgeNode {
+            id: project_id.clone(),
+            kind: NodeKind::Project,
+            label: "Maya Assistant".to_string(),
+            summary: "Mahes's personal AI research & work companion.".to_string(),
+        });
+
+        let already_linked = self
+            .edges
+            .iter()
+            .any(|e| e.from == item_id && e.to == concept_id);
+        if !already_linked {
+            let _ = self.connect(KnowledgeEdge {
+                from: item_id,
+                to: concept_id.clone(),
+                relation: if is_paper { "studies" } else { "implements" }.to_string(),
+                source: source_url.to_string(),
+                confidence: if is_paper { 0.85 } else { 0.7 },
+                date: date.to_string(),
+            });
+        }
+        let topic_linked = self
+            .edges
+            .iter()
+            .any(|e| e.from == concept_id && e.to == project_id);
+        if !topic_linked {
+            let _ = self.connect(KnowledgeEdge {
+                from: concept_id,
+                to: project_id,
+                relation: "relevant_to".to_string(),
+                source: "maya-research".to_string(),
+                confidence: 0.75,
+                date: date.to_string(),
+            });
+        }
+    }
+}
+
+fn slugify(input: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in input.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    out.trim_end_matches('-').chars().take(48).collect()
 }
 
 /// Thin wrapper around the Graphify Labs CLI (`graphifyy`) for codebase AST graphs.

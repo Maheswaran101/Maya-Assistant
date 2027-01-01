@@ -135,7 +135,9 @@ pub fn f32_to_pcm16_le(samples: &[f32]) -> Vec<u8> {
 /// Converts little-endian PCM16 bytes back into normalized `[-1.0, 1.0]` floats.
 pub fn pcm16_le_to_f32(bytes: &[u8]) -> Vec<f32> {
     bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|chunk| {
             let value = i16::from_le_bytes([chunk[0], chunk[1]]);
             value as f32 / i16::MAX as f32

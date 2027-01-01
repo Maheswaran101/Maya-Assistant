@@ -15,7 +15,7 @@ pub enum ConfigError {
     Parse(#[from] toml::de::Error),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MayaConfig {
     #[serde(default)]
     pub app: AppConfig,
@@ -31,20 +31,6 @@ pub struct MayaConfig {
     pub research: ResearchConfig,
     #[serde(default)]
     pub security: SecurityConfig,
-}
-
-impl Default for MayaConfig {
-    fn default() -> Self {
-        Self {
-            app: AppConfig::default(),
-            gemini: GeminiConfig::default(),
-            language: LanguageConfig::default(),
-            memory: MemoryConfig::default(),
-            observer: ObserverConfig::default(),
-            research: ResearchConfig::default(),
-            security: SecurityConfig::default(),
-        }
-    }
 }
 
 impl MayaConfig {
@@ -151,7 +137,7 @@ impl Default for MemoryConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ObserverConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -161,17 +147,6 @@ pub struct ObserverConfig {
     pub allow_continuous_screenshots: bool,
     #[serde(default)]
     pub allow_keystroke_logging: bool,
-}
-
-impl Default for ObserverConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            approved_folders: Vec::new(),
-            allow_continuous_screenshots: false,
-            allow_keystroke_logging: false,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
