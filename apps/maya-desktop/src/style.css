@@ -16,20 +16,49 @@ body,
 .maya {
   width: 100%;
   height: 100%;
-  padding: 14px;
+  padding: 10px;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 8px;
+  gap: 5px;
   color: #eaf2ff;
   background: radial-gradient(
-    ellipse at 50% 28%,
+    ellipse at 50% 25%,
     rgba(30, 58, 95, 0.97),
     rgba(9, 15, 29, 0.98)
   );
   border: 1px solid rgba(140, 190, 255, 0.24);
-  border-radius: 26px;
-  box-shadow: 0 14px 48px rgba(0, 0, 0, 0.4);
+  border-radius: 20px;
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.42);
+}
+
+.maya.compact {
+  padding: 0;
+  gap: 0;
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  justify-content: center;
+}
+
+.maya.compact .topbar,
+.maya.compact .vad-meter,
+.maya.compact .status,
+.maya.compact .controls,
+.maya.compact .chat-panel,
+.maya.compact .hint {
+  display: none;
+}
+
+.maya.compact .avatar-area {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+
+.maya.compact wobnimo-mascot {
+  width: 132px;
+  height: 132px;
 }
 
 .topbar {
@@ -160,8 +189,8 @@ button.danger:hover {
 }
 
 wobnimo-mascot {
-  width: 168px;
-  height: 168px;
+  width: 56px;
+  height: 56px;
   display: block;
   cursor: pointer;
 }
@@ -203,7 +232,26 @@ wobnimo-mascot {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding-right: 2px;
+  padding-right: 4px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
+}
+
+.chat-log::-webkit-scrollbar {
+  width: 6px;
+}
+
+.chat-log::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.chat-log::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.35);
+  border-radius: 999px;
+}
+
+.chat-log::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.55);
 }
 
 .msg {
@@ -233,6 +281,25 @@ wobnimo-mascot {
   background: rgba(239, 68, 68, 0.18);
   border: 1px solid rgba(248, 113, 113, 0.45);
   color: #fecaca;
+}
+
+.approval-card {
+  align-self: stretch;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(251, 191, 36, 0.5);
+  color: #fef3c7;
+}
+
+.approval-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.approval-actions button {
+  flex: 1;
+  padding: 5px 8px;
+  font-size: 11px;
 }
 
 .msg-meta {

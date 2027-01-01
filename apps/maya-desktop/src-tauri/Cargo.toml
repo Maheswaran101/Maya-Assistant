@@ -15,6 +15,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = [] }
 tauri-plugin-global-shortcut = "2"
+tauri-plugin-autostart = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dotenvy = "0.15"
@@ -22,6 +23,7 @@ maya-core = { path = "../../../crates/maya-core" }
 maya-security = { path = "../../../crates/maya-security" }
 maya-language = { path = "../../../crates/maya-language" }
 maya-gemini = { path = "../../../crates/maya-gemini" }
+maya-audio = { path = "../../../crates/maya-audio" }
 maya-live-voice = { path = "../../../crates/maya-live-voice" }
 maya-research = { path = "../../../crates/maya-research" }
 maya-memory = { path = "../../../crates/maya-memory" }
@@ -29,4 +31,6 @@ maya-graph = { path = "../../../crates/maya-graph" }
 maya-observer = { path = "../../../crates/maya-observer" }
 maya-cua = { path = "../../../crates/maya-cua" }
 maya-scheduler = { path = "../../../crates/maya-scheduler" }
+futures-util = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }

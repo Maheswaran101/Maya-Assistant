@@ -1,5 +1,6 @@
 import "./style.css";
 import "wobnimo/element";
+import { Pcm24kPlayer, downsampleToPcm16Base64 } from "./liveAudio";
 import {
   LANGUAGE_LABELS,
   STATUS_COPY,
@@ -26,11 +27,16 @@ let sending = false;
 let micActive = false;
 let micStream: MediaStream | null = null;
 let audioCtx: AudioContext | null = null;
+let processorNode: ScriptProcessorNode | null = null;
 let vadTimer: number | null = null;
+let liveUnlisten: (() => void) | null = null;
+const pcmPlayer = new Pcm24kPlayer();
+
+let compactMode = true;
 
 const app = document.querySelector<HTMLDivElement>("#app")!;
 app.innerHTML = `
-  <main class="maya">
+  <main class="maya compact" id="maya-root">
     <header class="topbar" data-tauri-drag-region>
       <div class="brand-group" data-tauri-drag-region>
         <span class="status-dot" id="dot" data-state="idle"></span>
@@ -39,12 +45,12 @@ app.innerHTML = `
       </div>
       <div class="top-actions">
         <button id="stop" class="icon-btn danger" title="Emergency stop (Ctrl+Shift+Esc)" aria-label="Emergency stop">■</button>
-        <button id="hide" class="icon-btn" title="Hide Maya" aria-label="Hide Maya">−</button>
+        <button id="hide" class="icon-btn" title="Shrink to orb" aria-label="Shrink to orb">−</button>
       </div>
     </header>
 
     <section class="avatar-area" data-tauri-drag-region>
-      <wobnimo-mascot id="mascot" character="mochi" state="idle"></wobnimo-mascot>
+      <wobnimo-mascot id="mascot" character="mochi" state="idle" title="Click: ON/OFF · Drag: move · Double-click: open chat"></wobnimo-mascot>
     </section>
 
     <div class="vad-meter" id="vad-meter" aria-hidden="true">
@@ -80,6 +86,7 @@ app.innerHTML = `
       <div class="chat-meta">
         <div class="chip-group">
           <button type="button" id="search-toggle" class="chip">Search: Off</button>
+          <button type="button" id="cua-toggle" class="chip">CUA: Off</button>
           <button type="button" id="research-btn" class="chip accent">Research</button>
         </div>
         <button type="button" id="clear-chat" class="chip">Clear</button>
@@ -90,6 +97,7 @@ app.innerHTML = `
   </main>
 `;
 
+const mayaRoot = document.querySelector<HTMLElement>("#maya-root")!;
 const mascot = document.querySelector("#mascot")!;
 const dot = document.querySelector<HTMLSpanElement>("#dot")!;
 const keyBadge = document.querySelector<HTMLSpanElement>("#key-badge")!;
@@ -108,10 +116,23 @@ const chatForm = document.querySelector<HTMLFormElement>("#chat-form")!;
 const chatInput = document.querySelector<HTMLInputElement>("#chat-input")!;
 const sendBtn = document.querySelector<HTMLButtonElement>("#send-btn")!;
 const searchToggle = document.querySelector<HTMLButtonElement>("#search-toggle")!;
+const cuaToggle = document.querySelector<HTMLButtonElement>("#cua-toggle")!;
 const researchBtn = document.querySelector<HTMLButtonElement>("#research-btn")!;
 const clearChatBtn = document.querySelector<HTMLButtonElement>("#clear-chat")!;
+let cuaEnabled = true;
+
+async function setCompactMode(next: boolean) {
+  compactMode = next;
+  mayaRoot.classList.toggle("compact", next);
+  try {
+    await invokeBackend("set_compact_mode", { compact: next });
+  } catch (err) {
+    console.error(err);
+  }
+}
 
 function render(customMessage?: string) {
+  mayaRoot.classList.toggle("compact", compactMode);
   mascot.setAttribute("state", currentState);
   dot.dataset.state = currentState;
   statusEl.textContent =
@@ -125,10 +146,77 @@ function render(customMessage?: string) {
   languageBtn.textContent = LANGUAGE_LABELS[currentLanguage];
   searchToggle.textContent = searchEnabled ? "Search: On" : "Search: Off";
   searchToggle.classList.toggle("is-on", searchEnabled);
+  cuaToggle.textContent = cuaEnabled ? "CUA: On" : "CUA: Off";
+  cuaToggle.classList.toggle("is-on", cuaEnabled);
   sendBtn.disabled = sending;
   researchBtn.disabled = sending;
   chatInput.disabled = sending;
   hintEl.textContent = `${activeShortcut} to toggle · Stop: Ctrl + Shift + Esc`;
+}
+
+function appendApprovalCard(call: { name: string; args: unknown }) {
+  const argsObj = (call.args ?? {}) as Record<string, unknown>;
+  let action: Record<string, unknown> | null = null;
+  let summary = "";
+
+  if (call.name === "open_app" && typeof argsObj.name === "string") {
+    action = { type: "open_app", name: argsObj.name };
+    summary = `Open app: ${argsObj.name}`;
+  } else if (call.name === "run_shell" && typeof argsObj.command === "string") {
+    action = { type: "run_shell", command: argsObj.command };
+    summary = `Run command: ${argsObj.command}`;
+  } else {
+    return;
+  }
+
+  const card = document.createElement("div");
+  card.className = "msg approval-card";
+  const meta = document.createElement("div");
+  meta.className = "msg-meta";
+  meta.textContent = "Approval required (CUA)";
+  const body = document.createElement("div");
+  body.className = "msg-text";
+  body.textContent = summary;
+
+  const actions = document.createElement("div");
+  actions.className = "approval-actions";
+  const approveBtn = document.createElement("button");
+  approveBtn.textContent = "Approve";
+  approveBtn.className = "primary";
+  const denyBtn = document.createElement("button");
+  denyBtn.textContent = "Deny";
+
+  const resolve = async (approved: boolean) => {
+    approveBtn.disabled = true;
+    denyBtn.disabled = true;
+    try {
+      const res = await invokeBackend<{ success: boolean; message: string }>(
+        "approve_cua_action",
+        { action, approved },
+      );
+      if (res) {
+        appendMessage(res.success ? "maya" : "error", res.message, "CUA");
+      }
+    } catch (err) {
+      appendMessage("error", String(err), "CUA");
+    }
+    card.remove();
+  };
+
+  approveBtn.addEventListener("click", () => {
+    void resolve(true);
+  });
+  denyBtn.addEventListener("click", () => {
+    void resolve(false);
+  });
+
+  actions.appendChild(approveBtn);
+  actions.appendChild(denyBtn);
+  card.appendChild(meta);
+  card.appendChild(body);
+  card.appendChild(actions);
+  chatLog.appendChild(card);
+  chatLog.scrollTop = chatLog.scrollHeight;
 }
 
 function appendMessage(
@@ -210,6 +298,11 @@ function stopVoiceCapture() {
     window.clearInterval(vadTimer);
     vadTimer = null;
   }
+  if (processorNode) {
+    processorNode.disconnect();
+    processorNode.onaudioprocess = null;
+    processorNode = null;
+  }
   if (micStream) {
     for (const track of micStream.getTracks()) {
       track.stop();
@@ -220,8 +313,16 @@ function stopVoiceCapture() {
     void audioCtx.close();
     audioCtx = null;
   }
+  if (liveUnlisten) {
+    liveUnlisten();
+    liveUnlisten = null;
+  }
+  pcmPlayer.close();
   micActive = false;
   vadFill.style.width = "0%";
+  if (isTauri) {
+    void invokeBackend("stop_live_voice").catch(() => {});
+  }
 }
 
 async function toggleVoiceCapture() {
@@ -233,6 +334,74 @@ async function toggleVoiceCapture() {
   }
 
   try {
+    if (isTauri) {
+      const { listen } = await import("@tauri-apps/api/event");
+      let liveUserBody: HTMLDivElement | null = null;
+      let liveMayaBody: HTMLDivElement | null = null;
+      const updateStreamingBubble = (role: "user" | "maya", chunk: string) => {
+        const existing = role === "user" ? liveUserBody : liveMayaBody;
+        if (existing) {
+          existing.textContent = `${existing.textContent ?? ""}${chunk}`;
+          chatLog.scrollTop = chatLog.scrollHeight;
+          return;
+        }
+        const wrapper = document.createElement("div");
+        wrapper.className = `msg ${role}-msg`;
+        const meta = document.createElement("div");
+        meta.className = "msg-meta";
+        meta.textContent = role === "user" ? "Voice" : "Live";
+        const body = document.createElement("div");
+        body.className = "msg-text";
+        body.textContent = chunk;
+        wrapper.appendChild(meta);
+        wrapper.appendChild(body);
+        chatLog.appendChild(wrapper);
+        chatLog.scrollTop = chatLog.scrollHeight;
+        if (role === "user") {
+          liveUserBody = body;
+        } else {
+          liveMayaBody = body;
+        }
+      };
+
+      liveUnlisten = await listen<{
+        kind: string;
+        data?: string;
+        text?: string;
+        time_left?: string | null;
+      }>("maya://live-event", (event) => {
+        const payload = event.payload;
+        if (payload.kind === "audio_base64" && payload.data) {
+          currentState = "speaking";
+          render();
+          pcmPlayer.playBase64(payload.data);
+        } else if (payload.kind === "interrupted") {
+          pcmPlayer.flush();
+          liveUserBody = null;
+          liveMayaBody = null;
+          currentState = "listening";
+          render("Interrupted — listening...");
+        } else if (payload.kind === "output_transcript" && payload.text) {
+          updateStreamingBubble("maya", payload.text);
+        } else if (payload.kind === "input_transcript" && payload.text) {
+          updateStreamingBubble("user", payload.text);
+        } else if (payload.kind === "turn_complete") {
+          liveUserBody = null;
+          liveMayaBody = null;
+          if (micActive && !paused) {
+            currentState = "listening";
+            render();
+          }
+        } else if (payload.kind === "go_away") {
+          stopVoiceCapture();
+          currentState = "error";
+          render("Live voice disconnected — click Voice to reconnect");
+        }
+      });
+
+      await invokeBackend("start_live_voice");
+    }
+
     // Hardware/browser noise cancellation + echo cancellation + AGC (CPU-friendly).
     micStream = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -247,6 +416,22 @@ async function toggleVoiceCapture() {
     const analyser = audioCtx.createAnalyser();
     analyser.fftSize = 512;
     source.connect(analyser);
+
+    if (isTauri) {
+      processorNode = audioCtx.createScriptProcessor(2048, 1, 1);
+      const silentGain = audioCtx.createGain();
+      silentGain.gain.value = 0;
+      const sampleRate = audioCtx.sampleRate;
+      processorNode.onaudioprocess = (evt) => {
+        if (!micActive || paused) return;
+        const input = evt.inputBuffer.getChannelData(0);
+        const b64 = downsampleToPcm16Base64(input, sampleRate, 16000);
+        void invokeBackend("send_live_audio", { pcm16Base64: b64 }).catch(() => {});
+      };
+      source.connect(processorNode);
+      processorNode.connect(silentGain);
+      silentGain.connect(audioCtx.destination);
+    }
 
     const data = new Float32Array(analyser.fftSize);
     micActive = true;
@@ -263,7 +448,7 @@ async function toggleVoiceCapture() {
       const pct = Math.min(100, Math.round(rms * 420));
       vadFill.style.width = `${pct}%`;
 
-      if (!sending && !paused) {
+      if (!sending && !paused && currentState !== "speaking") {
         const next: MayaState = rms >= 0.025 ? "listening" : backgroundActive ? "working" : "idle";
         if (currentState !== next) {
           currentState = next;
@@ -274,13 +459,14 @@ async function toggleVoiceCapture() {
   } catch (err) {
     stopVoiceCapture();
     currentState = "error";
-    render("Mic permission denied");
-    appendMessage("error", `Microphone unavailable: ${String(err)}`);
+    render("Live voice unavailable");
+    appendMessage("error", `Voice error: ${String(err)}`);
   }
 }
 
 async function handleActivate() {
   if (backgroundActive) {
+    stopVoiceCapture();
     currentState = "idle";
     backgroundActive = false;
     paused = false;
@@ -300,12 +486,14 @@ async function handleActivate() {
     if (snap) {
       applySnapshot(snap);
     } else {
-      setTimeout(() => {
-        backgroundActive = true;
-        paused = false;
-        currentState = "working";
-        render();
-      }, 350);
+      backgroundActive = true;
+      paused = false;
+      currentState = "working";
+      render();
+    }
+    // Also start Gemini Live voice immediately on one-click bot activation.
+    if (!micActive) {
+      await toggleVoiceCapture();
     }
   } catch (err) {
     console.error(err);
@@ -389,7 +577,10 @@ async function handleChatSubmit(event: SubmitEvent) {
       const badge = reply.guardrail_note
         ? `${reply.detected_language} · 🛡 ${reply.guardrail_note}`
         : reply.detected_language;
-      appendMessage("maya", reply.text || "(No text returned)", badge, reply.grounding_sources);
+      appendMessage("maya", reply.text || (reply.function_calls.length > 0 ? "Action requested below:" : "(No text returned)"), badge, reply.grounding_sources);
+      for (const call of reply.function_calls) {
+        appendApprovalCard(call);
+      }
       setTimeout(() => {
         if (!paused) {
           currentState = backgroundActive ? "working" : "idle";
@@ -470,7 +661,14 @@ async function setupTauriWindow() {
 
   try {
     applySnapshot(await invokeBackend<RuntimeSnapshot>("get_runtime_snapshot"));
-    applyGeminiStatus(await invokeBackend<GeminiStatus>("get_gemini_status"));
+    const gemStatus = await invokeBackend<GeminiStatus>("get_gemini_status");
+    applyGeminiStatus(gemStatus);
+    if (gemStatus?.api_key_configured) {
+      await handleActivate();
+    } else {
+      // Keep local privacy-safe monitoring + offline memory queue running even without Gemini key.
+      applySnapshot(await invokeBackend<RuntimeSnapshot>("activate_maya_background"));
+    }
   } catch (err) {
     console.error("Failed to load Maya status:", err);
   }
@@ -480,16 +678,20 @@ async function setupTauriWindow() {
   const win = getCurrentWindow();
 
   hideBtn.addEventListener("click", async () => {
-    await win.hide();
+    await setCompactMode(true);
   });
 
   const toggleWindow = async () => {
-    if (await win.isVisible()) {
-      await win.hide();
-    } else {
+    if (compactMode) {
+      await setCompactMode(false);
       await win.show();
       await win.setFocus();
       chatInput.focus();
+    } else if (await win.isVisible()) {
+      await setCompactMode(true);
+    } else {
+      await win.show();
+      await win.setFocus();
     }
   };
 
@@ -507,6 +709,12 @@ async function setupTauriWindow() {
   }
 
   try {
+    await register("Ctrl+Alt+Space", toggleWindow);
+  } catch (err) {
+    console.warn("Could not register Ctrl+Alt+Space shortcut:", err);
+  }
+
+  try {
     await register("Ctrl+Shift+Escape", handleEmergencyStop);
   } catch (err) {
     console.warn("Could not register emergency stop shortcut:", err);
@@ -514,20 +722,47 @@ async function setupTauriWindow() {
 }
 
 let mascotPointerDown: { x: number; y: number } | null = null;
+let mascotDragging = false;
+
 mascot.addEventListener("pointerdown", (event) => {
   const e = event as PointerEvent;
+  if (e.button !== 0) return;
   mascotPointerDown = { x: e.clientX, y: e.clientY };
+  mascotDragging = false;
 });
-mascot.addEventListener("pointerup", (event) => {
-  if (!mascotPointerDown) return;
-  const e = event as PointerEvent;
-  const dx = Math.abs(e.clientX - mascotPointerDown.x);
-  const dy = Math.abs(e.clientY - mascotPointerDown.y);
+
+window.addEventListener("pointermove", (event) => {
+  if (!mascotPointerDown || mascotDragging) return;
+  const dx = event.clientX - mascotPointerDown.x;
+  const dy = event.clientY - mascotPointerDown.y;
+  if (Math.hypot(dx, dy) > 4) {
+    mascotDragging = true;
+    mascotPointerDown = null;
+    if (isTauri) {
+      void import("@tauri-apps/api/window")
+        .then(({ getCurrentWindow }) => getCurrentWindow().startDragging())
+        .catch((err) => console.error("Drag failed:", err));
+    }
+  }
+});
+
+window.addEventListener("pointerup", (event) => {
+  const wasPending = mascotPointerDown !== null;
+  const wasDragging = mascotDragging;
   mascotPointerDown = null;
-  // Short click toggles Maya ON <-> OFF; dragging moves her smoothly.
-  if (dx < 6 && dy < 6) {
+  mascotDragging = false;
+  // Short left-click toggles Maya ON <-> OFF immediately; dragging moves her smoothly.
+  if (wasPending && !wasDragging && event.button === 0) {
     void handleActivate();
   }
+});
+
+mascot.addEventListener("dblclick", () => {
+  void setCompactMode(!compactMode);
+});
+mascot.addEventListener("contextmenu", (event) => {
+  event.preventDefault();
+  void setCompactMode(!compactMode);
 });
 
 activateBtn.addEventListener("click", handleActivate);
@@ -544,6 +779,18 @@ researchBtn.addEventListener("click", () => {
 searchToggle.addEventListener("click", () => {
   searchEnabled = !searchEnabled;
   render();
+});
+cuaToggle.addEventListener("click", async () => {
+  const next = !cuaEnabled;
+  cuaEnabled = next;
+  render();
+  try {
+    await invokeBackend("toggle_cua_enabled", { enabled: next });
+  } catch (err) {
+    cuaEnabled = !next;
+    render();
+    console.error(err);
+  }
 });
 clearChatBtn.addEventListener("click", async () => {
   chatLog.innerHTML = "";

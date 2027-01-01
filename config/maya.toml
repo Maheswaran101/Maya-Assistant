@@ -17,7 +17,7 @@ mode = "auto"
 preserve_technical_terms = true
 
 [memory]
-hindsight_url = "http://localhost:8888"
+hindsight_url = "http://localhost:18888"
 categories = [
   "profile",
   "projects",
@@ -30,7 +30,7 @@ categories = [
 [observer]
 # Explicitly opt-in: add only project folders Maya is allowed to observe.
 enabled = false
-approved_folders = []
+approved_folders = ["C:\\Maya-Assistant"]
 allow_continuous_screenshots = false
 allow_keystroke_logging = false
 
@@ -49,4 +49,4 @@ topics = [
 
 [security]
 require_approval_for_consequential_actions = true
-cua_enabled_by_default = false
+cua_enabled_by_default = true

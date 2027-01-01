@@ -181,7 +181,7 @@ impl Default for SecurityConfig {
     fn default() -> Self {
         Self {
             require_approval_for_consequential_actions: true,
-            cua_enabled_by_default: false,
+            cua_enabled_by_default: true,
         }
     }
 }
@@ -214,7 +214,7 @@ fn default_language_mode() -> String {
     "auto".to_string()
 }
 fn default_hindsight_url() -> String {
-    "http://localhost:8888".to_string()
+    "http://localhost:18888".to_string()
 }
 fn default_memory_categories() -> Vec<String> {
     vec![
@@ -261,7 +261,7 @@ mod tests {
         assert_eq!(cfg.gemini.live_model, "gemini-live-1");
         assert!(!cfg.observer.allow_continuous_screenshots);
         assert!(!cfg.observer.allow_keystroke_logging);
-        assert!(!cfg.security.cua_enabled_by_default);
+        assert!(cfg.security.cua_enabled_by_default);
         assert!(cfg.security.require_approval_for_consequential_actions);
         assert_eq!(cfg.memory.categories.len(), 6);
     }
@@ -280,6 +280,6 @@ live_model = "gemini-live-1"
         assert_eq!(cfg.app.mascot, "volt");
         assert_eq!(cfg.app.global_shortcut, "Ctrl+Shift+Space");
         assert_eq!(cfg.app.name, "Maya");
-        assert_eq!(cfg.memory.hindsight_url, "http://localhost:8888");
+        assert_eq!(cfg.memory.hindsight_url, "http://localhost:18888");
     }
 }

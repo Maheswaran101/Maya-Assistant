@@ -1,3 +1,7 @@
+pub mod rnnoise;
+
+pub use rnnoise::{DenoiseResult, RnnoisePipeline, RNNOISE_FRAME_SIZE, RNNOISE_SAMPLE_RATE};
+
 use serde::{Deserialize, Serialize};
 
 /// Sample rate expected by Gemini Live audio input (16 kHz mono PCM16).

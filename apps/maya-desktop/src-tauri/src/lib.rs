@@ -1,47 +1,68 @@
+use futures_util::{SinkExt, StreamExt};
+use maya_audio::RnnoisePipeline;
 use maya_core::{MayaConfig, MayaState, RuntimeSnapshot};
-use maya_cua::{DryRunCuaDriver, GuardedCuaExecutor};
+use maya_cua::{CuaAction, CuaResult, GuardedCuaExecutor, NativeCuaDriver};
 use maya_gemini::{
-    ChatMessage, FunctionCall, GeminiClient, GeminiStatus, GenerateOptions, GroundingSource,
+    ChatMessage, FunctionCall, FunctionDeclaration, GeminiClient, GeminiStatus, GenerateOptions,
+    GroundingSource,
 };
 use maya_graph::{GraphifyCli, ResearchGraph};
-use maya_language::{resolve_language, system_instruction, LanguageMode};
-use maya_live_voice::{LiveSessionConfig, LiveSessionController, GEMINI_LIVE_WS_BASE};
+use maya_language::{resolve_language, system_instruction, Language, LanguageMode};
+use maya_live_voice::{
+    connect_live_session, LiveServerEvent, LiveSessionConfig, LiveSessionController,
+    GEMINI_LIVE_WS_BASE,
+};
 use maya_memory::{
     classify_memory_category, should_retain_conversation, HindsightClient, MemoryCategory,
     MemoryRecord,
 };
-use maya_observer::{WorkEvent, WorkInsight, WorkObserver};
+use maya_observer::{
+    is_private_window_title, OfflineMemoryQueue, WorkEvent, WorkInsight, WorkObserver,
+};
 use maya_research::{format_briefing_context, EvidenceKind, ResearchBriefing, ResearchEngine};
 use maya_scheduler::{GitChangeTracker, SchedulerHandle};
 use maya_security::{
     detect_dangerous_command, sanitize_user_input, SecurityPolicy, MAX_INPUT_CHARS,
 };
 use serde::Serialize;
+use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tauri::{Manager, PhysicalPosition, State};
-use tokio::sync::mpsc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, State};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+use tokio::sync::{mpsc, watch};
+use tokio_tungstenite::tungstenite::Message;
 
 const GRAPH_DATA_FILE: &str = "data/research_graph.json";
 const OBSERVER_DATA_FILE: &str = "data/work_events.json";
+const PENDING_DATA_FILE: &str = "data/pending_memories.json";
+
+pub struct LiveBridge {
+    audio_tx: mpsc::Sender<String>,
+    stop_tx: watch::Sender<bool>,
+}
 
 pub struct AppState {
     pub runtime: Mutex<RuntimeSnapshot>,
     pub history: Mutex<Vec<ChatMessage>>,
     pub graph: Arc<Mutex<ResearchGraph>>,
     pub observer: Arc<Mutex<WorkObserver>>,
+    pub pending_queue: Arc<Mutex<OfflineMemoryQueue>>,
     pub scheduler: Mutex<SchedulerHandle>,
+    pub live_bridge: Mutex<Option<LiveBridge>>,
+    pub denoiser: Mutex<RnnoisePipeline>,
     pub approved_folders: Vec<PathBuf>,
     pub research_topics: Vec<String>,
     pub research_interval_minutes: u64,
     pub security: SecurityPolicy,
+    pub cua_armed: Mutex<bool>,
     pub gemini: GeminiClient,
     pub research: ResearchEngine,
     pub memory: HindsightClient,
     pub graphify: GraphifyCli,
-    pub cua: GuardedCuaExecutor<DryRunCuaDriver>,
+    pub cua: GuardedCuaExecutor<NativeCuaDriver>,
     pub live_model: String,
     pub preserve_technical_terms: bool,
 }
@@ -85,8 +106,24 @@ pub struct SubsystemStatus {
 }
 
 fn load_env_files() {
-    for candidate in [".env", "../.env", "../../.env"] {
-        let path = PathBuf::from(candidate);
+    let mut candidates: Vec<PathBuf> = vec![
+        PathBuf::from(".env"),
+        PathBuf::from("../.env"),
+        PathBuf::from("../../.env"),
+        PathBuf::from("../../../.env"),
+        PathBuf::from("../../../../.env"),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(".env"));
+        }
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        candidates.push(PathBuf::from(appdata).join("Maya").join(".env"));
+    }
+    candidates.push(PathBuf::from(r"C:\Maya-Assistant\.env"));
+
+    for path in candidates {
         if path.exists() {
             let _ = dotenvy::from_path(path);
             return;
@@ -95,12 +132,29 @@ fn load_env_files() {
 }
 
 fn load_maya_config() -> MayaConfig {
-    for candidate in [
-        "config/maya.toml",
-        "../config/maya.toml",
-        "../../config/maya.toml",
-    ] {
-        let path = PathBuf::from(candidate);
+    let mut candidates: Vec<PathBuf> = vec![
+        PathBuf::from("config/maya.toml"),
+        PathBuf::from("../config/maya.toml"),
+        PathBuf::from("../../config/maya.toml"),
+        PathBuf::from("../../../config/maya.toml"),
+        PathBuf::from("../../../../config/maya.toml"),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("config").join("maya.toml"));
+        }
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        candidates.push(
+            PathBuf::from(appdata)
+                .join("Maya")
+                .join("config")
+                .join("maya.toml"),
+        );
+    }
+    candidates.push(PathBuf::from(r"C:\Maya-Assistant\config\maya.toml"));
+
+    for path in candidates {
         if path.exists() {
             return MayaConfig::load_or_default(path);
         }
@@ -201,11 +255,68 @@ fn set_maya_state(state: State<'_, AppState>, next: String) -> Result<RuntimeSna
     Ok(guard.clone())
 }
 
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn parse_category(name: &str) -> MemoryCategory {
+    match name {
+        "profile" => MemoryCategory::Profile,
+        "projects" => MemoryCategory::Projects,
+        "knowledge" => MemoryCategory::Knowledge,
+        "struggles" => MemoryCategory::Struggles,
+        "research" => MemoryCategory::Research,
+        "insights" => MemoryCategory::Insights,
+        _ => MemoryCategory::Projects,
+    }
+}
+
+/// Reads only the foreground window title (no screenshots, no keystrokes) on Windows.
+fn read_active_window_title() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        let script = r#"
+Add-Type -TypeDefinition 'using System; using System.Text; using System.Runtime.InteropServices; public class Win { [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n); }'
+$h = [Win]::GetForegroundWindow()
+$sb = New-Object System.Text.StringBuilder 256
+[Win]::GetWindowText($h, $sb, 256) | Out-Null
+$sb.ToString()
+"#;
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let title = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if title.is_empty() || is_private_window_title(&title) {
+            None
+        } else {
+            Some(title)
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+fn queue_local_memory(queue: &Arc<Mutex<OfflineMemoryQueue>>, category: &str, content: &str, source: &str) {
+    if let Ok(mut q) = queue.lock() {
+        q.enqueue(category, content, source, now_unix_secs());
+        let _ = q.save_json(PENDING_DATA_FILE);
+    }
+}
+
 #[tauri::command]
 fn activate_maya_background(state: State<'_, AppState>) -> Result<RuntimeSnapshot, String> {
     state.security.emergency_stop().reset();
 
-    // Start event-driven watcher + periodic Git & research scheduler.
+    // Start event-driven watcher + periodic Git, window-title, offline-sync & research scheduler.
     let (evt_tx, mut evt_rx) = mpsc::unbounded_channel::<WorkEvent>();
     let mut stop_rx = {
         let mut sched = state
@@ -213,12 +324,17 @@ fn activate_maya_background(state: State<'_, AppState>) -> Result<RuntimeSnapsho
             .lock()
             .map_err(|_| "failed to lock scheduler".to_string())?;
         if !state.approved_folders.is_empty() {
-            let _ = sched.start_folder_watcher(&state.approved_folders, evt_tx.clone());
+            match sched.start_folder_watcher(&state.approved_folders, evt_tx.clone()) {
+                Ok(rx) => rx,
+                Err(_) => sched.mark_running(),
+            }
+        } else {
+            sched.mark_running()
         }
-        sched.mark_running()
     };
 
     let obs_arc = Arc::clone(&state.observer);
+    let queue_arc = Arc::clone(&state.pending_queue);
     let policy = state.security.clone();
     let approved_folders = state.approved_folders.clone();
     let graph_arc = Arc::clone(&state.graph);
@@ -229,11 +345,13 @@ fn activate_maya_background(state: State<'_, AppState>) -> Result<RuntimeSnapsho
 
     tauri::async_runtime::spawn(async move {
         let mut git_tracker = GitChangeTracker::new();
+        let mut last_window_title = String::new();
         let mut git_tick = tokio::time::interval(Duration::from_secs(30));
+        let mut window_tick = tokio::time::interval(Duration::from_secs(20));
+        let mut sync_tick = tokio::time::interval(Duration::from_secs(45));
         let mut research_tick = tokio::time::interval(Duration::from_secs(interval_mins * 60));
         let mut topic_idx = 0usize;
 
-        // Skip immediate first fire on research so startup stays lightweight.
         research_tick.tick().await;
 
         loop {
@@ -246,9 +364,28 @@ fn activate_maya_background(state: State<'_, AppState>) -> Result<RuntimeSnapsho
                 maybe_evt = evt_rx.recv() => {
                     if let Some(evt) = maybe_evt {
                         if let Ok(mut obs) = obs_arc.lock() {
-                            if obs.record(evt, &policy) {
+                            if obs.record(evt.clone(), &policy) {
                                 let _ = obs.save_json(OBSERVER_DATA_FILE);
+                                queue_local_memory(
+                                    &queue_arc,
+                                    "projects",
+                                    &format!("[{}] {}", evt.project, evt.detail),
+                                    "maya-observer:file",
+                                );
                             }
+                        }
+                    }
+                }
+                _ = window_tick.tick() => {
+                    if let Some(title) = read_active_window_title() {
+                        if title != last_window_title {
+                            last_window_title = title.clone();
+                            queue_local_memory(
+                                &queue_arc,
+                                "projects",
+                                &format!("Active window/tab: {title}"),
+                                "maya-observer:window",
+                            );
                         }
                     }
                 }
@@ -260,14 +397,49 @@ fn activate_maya_background(state: State<'_, AppState>) -> Result<RuntimeSnapsho
                                     let _ = obs.save_json(OBSERVER_DATA_FILE);
                                 }
                             }
-                            let mem = memory_client.clone();
-                            tokio::spawn(async move {
-                                let _ = mem.retain(&MemoryRecord {
-                                    category: MemoryCategory::Projects,
-                                    content: format!("[{}] {}", evt.project, evt.detail),
-                                    source: "maya-scheduler:git".to_string(),
-                                }).await;
-                            });
+                            let msg = format!("[{}] {}", evt.project, evt.detail);
+                            if memory_client.retain(&MemoryRecord {
+                                category: MemoryCategory::Projects,
+                                content: msg.clone(),
+                                source: "maya-scheduler:git".to_string(),
+                            }).await.is_err() {
+                                queue_local_memory(&queue_arc, "projects", &msg, "maya-scheduler:git");
+                            }
+                        }
+                    }
+                }
+                _ = sync_tick.tick() => {
+                    // Auto-flush locally queued offline memories whenever Hindsight is reachable.
+                    let batch = {
+                        if let Ok(mut q) = queue_arc.lock() {
+                            if q.is_empty() {
+                                Vec::new()
+                            } else {
+                                let drained = q.drain_batch(10);
+                                let _ = q.save_json(PENDING_DATA_FILE);
+                                drained
+                            }
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    if !batch.is_empty() {
+                        let mut failed = Vec::new();
+                        for item in batch {
+                            let res = memory_client.retain(&MemoryRecord {
+                                category: parse_category(&item.category),
+                                content: item.content.clone(),
+                                source: item.source.clone(),
+                            }).await;
+                            if res.is_err() {
+                                failed.push(item);
+                            }
+                        }
+                        if !failed.is_empty() {
+                            if let Ok(mut q) = queue_arc.lock() {
+                                q.requeue_front(failed);
+                                let _ = q.save_json(PENDING_DATA_FILE);
+                            }
                         }
                     }
                 }
@@ -278,11 +450,13 @@ fn activate_maya_background(state: State<'_, AppState>) -> Result<RuntimeSnapsho
                         if !briefing.items.is_empty() {
                             persist_briefing_to_graph(&graph_arc, &briefing);
                             let summary = format_briefing_context(&briefing);
-                            let _ = memory_client.retain(&MemoryRecord {
+                            if memory_client.retain(&MemoryRecord {
                                 category: MemoryCategory::Research,
-                                content: summary,
+                                content: summary.clone(),
                                 source: "maya-scheduler:research".to_string(),
-                            }).await;
+                            }).await.is_err() {
+                                queue_local_memory(&queue_arc, "research", &summary, "maya-scheduler:research");
+                            }
                         }
                     }
                 }
@@ -302,6 +476,11 @@ fn activate_maya_background(state: State<'_, AppState>) -> Result<RuntimeSnapsho
 fn pause_maya(state: State<'_, AppState>) -> Result<RuntimeSnapshot, String> {
     if let Ok(mut sched) = state.scheduler.lock() {
         sched.stop();
+    }
+    if let Ok(mut live) = state.live_bridge.lock() {
+        if let Some(bridge) = live.take() {
+            let _ = bridge.stop_tx.send(true);
+        }
     }
     let mut guard = state
         .runtime
@@ -339,6 +518,11 @@ fn trigger_emergency_stop(state: State<'_, AppState>) -> Result<RuntimeSnapshot,
     state.security.emergency_stop().trigger();
     if let Ok(mut sched) = state.scheduler.lock() {
         sched.stop();
+    }
+    if let Ok(mut live) = state.live_bridge.lock() {
+        if let Some(bridge) = live.take() {
+            let _ = bridge.stop_tx.send(true);
+        }
     }
     let mut guard = state
         .runtime
@@ -432,10 +616,36 @@ async fn chat_with_maya(
         hist.clone()
     };
 
+    let cua_armed = state.cua_armed.lock().map(|v| *v).unwrap_or(false);
+    let function_declarations = if cua_armed {
+        vec![
+            FunctionDeclaration {
+                name: "open_app".to_string(),
+                description: "Open a Windows application by name or path (e.g., notepad, calc, code).".to_string(),
+                parameters: json!({
+                    "type": "OBJECT",
+                    "properties": { "name": { "type": "STRING" } },
+                    "required": ["name"]
+                }),
+            },
+            FunctionDeclaration {
+                name: "run_shell".to_string(),
+                description: "Request execution of a shell command after explicit user approval.".to_string(),
+                parameters: json!({
+                    "type": "OBJECT",
+                    "properties": { "command": { "type": "STRING" } },
+                    "required": ["command"]
+                }),
+            },
+        ]
+    } else {
+        Vec::new()
+    };
+
     let options = GenerateOptions {
         system_instruction: Some(sys_prompt),
         use_search_grounding: use_search.unwrap_or(false),
-        function_declarations: Vec::new(),
+        function_declarations,
         temperature: Some(0.5),
     };
 
@@ -561,6 +771,278 @@ async fn run_deep_research(
     })
 }
 
+#[tauri::command]
+async fn start_live_voice(app: AppHandle, state: State<'_, AppState>) -> Result<LiveVoiceInfo, String> {
+    if state.security.emergency_stop().is_triggered() {
+        return Err("Emergency stop is active. Click Resume to continue.".to_string());
+    }
+    let api_key = state
+        .gemini
+        .api_key()
+        .ok_or_else(|| "GEMINI_API_KEY is not configured in .env".to_string())?
+        .to_string();
+
+    // Stop any previous session before opening a new one.
+    if let Ok(mut guard) = state.live_bridge.lock() {
+        if let Some(prev) = guard.take() {
+            let _ = prev.stop_tx.send(true);
+        }
+    }
+
+    let mode = state
+        .runtime
+        .lock()
+        .ok()
+        .and_then(|rt| LanguageMode::from_str(&rt.active_language_mode).ok())
+        .unwrap_or(LanguageMode::Auto);
+    let target_language = match mode {
+        LanguageMode::Tamil => Language::Tamil,
+        LanguageMode::Tanglish => Language::Tanglish,
+        LanguageMode::Auto | LanguageMode::English => Language::English,
+    };
+
+    let memory_context = state.memory.recall_context_block("Maya Mahes voice", 2).await;
+    let config = LiveSessionConfig {
+        model: state.live_model.clone(),
+        voice_name: "Fola".to_string(),
+        target_language,
+        preserve_technical_terms: state.preserve_technical_terms,
+        memory_context: if memory_context.is_empty() {
+            None
+        } else {
+            Some(memory_context)
+        },
+    };
+
+    let (mut sink, mut stream) = connect_live_session(
+        &api_key,
+        config.clone(),
+        state.security.emergency_stop().clone(),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let (audio_tx, mut audio_rx) = mpsc::channel::<String>(64);
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+
+    if let Ok(mut guard) = state.live_bridge.lock() {
+        *guard = Some(LiveBridge { audio_tx, stop_tx });
+    }
+    if let Ok(mut den) = state.denoiser.lock() {
+        den.reset();
+    }
+    if let Ok(mut rt) = state.runtime.lock() {
+        rt.set_state(MayaState::Listening);
+    }
+
+    let mem = state.memory.clone();
+    let app_events = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut last_user_text = String::new();
+        let mut last_model_text = String::new();
+
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        let end_json = LiveSessionController::build_audio_stream_end_payload().to_string();
+                        let _ = sink.send(Message::Text(end_json.into())).await;
+                        let _ = sink.close().await;
+                        break;
+                    }
+                }
+                Some(b64) = audio_rx.recv() => {
+                    let payload = LiveSessionController::build_audio_input_payload(&b64).to_string();
+                    if sink.send(Message::Text(payload.into())).await.is_err() {
+                        let _ = app_events.emit("maya://live-event", LiveServerEvent::GoAway { time_left: None });
+                        break;
+                    }
+                }
+                next_msg = stream.next() => {
+                    match next_msg {
+                        Some(Ok(msg)) => {
+                            let text = match msg {
+                                Message::Text(t) => t.to_string(),
+                                Message::Binary(b) => String::from_utf8_lossy(&b).to_string(),
+                                Message::Close(_) => break,
+                                _ => continue,
+                            };
+                            if let Ok(raw) = serde_json::from_str::<Value>(&text) {
+                                for event in LiveSessionController::parse_server_messages(&raw) {
+                                    match &event {
+                                        LiveServerEvent::InputTranscript { text } => {
+                                            last_user_text.push_str(text);
+                                        }
+                                        LiveServerEvent::OutputTranscript { text } => {
+                                            last_model_text.push_str(text);
+                                        }
+                                        LiveServerEvent::TurnComplete => {
+                                            if should_retain_conversation(&last_user_text, &last_model_text) {
+                                                let cat = classify_memory_category(&last_user_text);
+                                                let content = format!(
+                                                    "Mahes (voice): {}\nMaya (voice): {}",
+                                                    last_user_text.trim(),
+                                                    last_model_text.trim()
+                                                );
+                                                let m = mem.clone();
+                                                tokio::spawn(async move {
+                                                    let _ = m.retain(&MemoryRecord {
+                                                        category: cat,
+                                                        content,
+                                                        source: "maya-live-voice".to_string(),
+                                                    }).await;
+                                                });
+                                            }
+                                            last_user_text.clear();
+                                            last_model_text.clear();
+                                        }
+                                        _ => {}
+                                    }
+                                    let _ = app_events.emit("maya://live-event", event);
+                                }
+                            }
+                        }
+                        _ => {
+                            let _ = app_events.emit("maya://live-event", LiveServerEvent::GoAway { time_left: None });
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(LiveVoiceInfo {
+        endpoint: GEMINI_LIVE_WS_BASE.to_string(),
+        model: config.model,
+        voice_name: config.voice_name,
+        ready: true,
+    })
+}
+
+#[tauri::command]
+async fn send_live_audio(state: State<'_, AppState>, pcm16_base64: String) -> Result<f32, String> {
+    let (denoised, forward) = {
+        let mut den = state
+            .denoiser
+            .lock()
+            .map_err(|_| "failed to lock RNNoise denoiser".to_string())?;
+        match den.denoise_pcm16_base64(&pcm16_base64) {
+            Some(clean) => {
+                let fwd = den.should_forward_speech(clean.vad_probability, 0.45);
+                (Some(clean), fwd)
+            }
+            None => (None, false),
+        }
+    };
+
+    let Some(clean) = denoised else {
+        return Ok(0.0);
+    };
+
+    if forward {
+        let tx = state
+            .live_bridge
+            .lock()
+            .map_err(|_| "failed to lock live bridge".to_string())?
+            .as_ref()
+            .map(|b| b.audio_tx.clone());
+        if let Some(sender) = tx {
+            let _ = sender.try_send(clean.pcm16_base64);
+        }
+    }
+    Ok(clean.vad_probability)
+}
+
+#[tauri::command]
+fn stop_live_voice(state: State<'_, AppState>) -> Result<(), String> {
+    if let Ok(mut guard) = state.live_bridge.lock() {
+        if let Some(bridge) = guard.take() {
+            let _ = bridge.stop_tx.send(true);
+        }
+    }
+    if let Ok(mut den) = state.denoiser.lock() {
+        den.reset();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn delete_memory_bank(state: State<'_, AppState>, bank: String) -> Result<(), String> {
+    let targets: Vec<MemoryCategory> = match bank.trim().to_ascii_lowercase().as_str() {
+        "all" => MemoryCategory::ALL.to_vec(),
+        "profile" => vec![MemoryCategory::Profile],
+        "projects" => vec![MemoryCategory::Projects],
+        "knowledge" => vec![MemoryCategory::Knowledge],
+        "struggles" => vec![MemoryCategory::Struggles],
+        "research" => vec![MemoryCategory::Research],
+        "insights" => vec![MemoryCategory::Insights],
+        other => return Err(format!("Unknown memory bank: '{other}'")),
+    };
+    for cat in targets {
+        state.memory.clear_bank(cat).await.map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn toggle_cua_enabled(state: State<'_, AppState>, enabled: bool) -> Result<bool, String> {
+    let mut armed = state
+        .cua_armed
+        .lock()
+        .map_err(|_| "failed to lock CUA armed flag".to_string())?;
+    *armed = enabled;
+    Ok(*armed)
+}
+
+#[tauri::command]
+fn approve_cua_action(
+    state: State<'_, AppState>,
+    action: CuaAction,
+    approved: bool,
+) -> Result<CuaResult, String> {
+    let armed = state.cua_armed.lock().map(|v| *v).unwrap_or(false);
+    let mut policy = state.security.clone();
+    policy.cua_enabled = armed;
+
+    if !approved {
+        return Ok(CuaResult {
+            success: false,
+            message: format!("Cancelled '{}' by user.", action.label()),
+        });
+    }
+
+    state
+        .cua
+        .run(&action, &policy, true)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_compact_mode(app: AppHandle, compact: bool) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("main") {
+        let (target_w, target_h) = if compact {
+            (140.0, 140.0)
+        } else {
+            (300.0, 280.0)
+        };
+        let prev_pos = window.outer_position().ok();
+        let prev_size = window.outer_size().ok();
+
+        let _ = window.set_size(LogicalSize::new(target_w, target_h));
+
+        // Keep the bottom-right corner anchored smoothly when expanding/collapsing.
+        if let (Some(pos), Some(old), Ok(new_size)) = (prev_pos, prev_size, window.outer_size()) {
+            let right_edge = pos.x + old.width as i32;
+            let bottom_edge = pos.y + old.height as i32;
+            let next_x = (right_edge - new_size.width as i32).max(0);
+            let next_y = (bottom_edge - new_size.height as i32).max(0);
+            let _ = window.set_position(PhysicalPosition::new(next_x, next_y));
+        }
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     load_env_files();
@@ -578,41 +1060,63 @@ pub fn run() {
     );
     let runtime = RuntimeSnapshot::from_config(&config);
     let gemini = GeminiClient::from_env(config.gemini.text_model, config.gemini.api_key_env);
-    let memory = HindsightClient::new(config.memory.hindsight_url);
+    let hindsight_url = std::env::var("HINDSIGHT_API_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or(config.memory.hindsight_url);
+    let memory = HindsightClient::new(hindsight_url);
     let graphify = GraphifyCli::new(
         std::env::var("GRAPHIFY_BIN").unwrap_or_else(|_| "graphify".to_string()),
     );
     let graph = Arc::new(Mutex::new(ResearchGraph::load_or_new(GRAPH_DATA_FILE)));
     let observer = Arc::new(Mutex::new(WorkObserver::load_or_new(OBSERVER_DATA_FILE)));
+    let pending_queue = Arc::new(Mutex::new(OfflineMemoryQueue::load_or_new(PENDING_DATA_FILE)));
 
+    let memory_init = memory.clone();
     tauri::Builder::default()
         .manage(AppState {
             runtime: Mutex::new(runtime),
             history: Mutex::new(Vec::new()),
             graph,
             observer,
+            pending_queue,
             scheduler: Mutex::new(SchedulerHandle::new()),
+            live_bridge: Mutex::new(None),
+            denoiser: Mutex::new(RnnoisePipeline::new()),
             approved_folders,
             research_topics: config.research.topics,
             research_interval_minutes: config.research.interval_minutes,
             security,
+            cua_armed: Mutex::new(config.security.cua_enabled_by_default),
             gemini,
             research: ResearchEngine::default(),
             memory,
             graphify,
-            cua: GuardedCuaExecutor::new(DryRunCuaDriver),
+            cua: GuardedCuaExecutor::new(NativeCuaDriver::new()),
             live_model: config.gemini.live_model,
             preserve_technical_terms: config.language.preserve_technical_terms,
         })
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .setup(|app| {
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec!["--background"]),
+        ))
+        .setup(move |app| {
+            // Enable auto-start on laptop boot so Maya is always ready in the background.
+            let _ = app.autolaunch().enable();
+            // Auto-create all 6 Hindsight memory banks if Docker Hindsight is reachable.
+            let mem = memory_init.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = mem.ensure_all_banks().await;
+            });
+
             if let Some(window) = app.get_webview_window("main") {
                 if let (Ok(Some(monitor)), Ok(win_size)) =
                     (window.primary_monitor(), window.outer_size())
                 {
                     let screen = monitor.size();
-                    let right_margin = 24u32;
-                    let bottom_margin = 64u32;
+                    let right_margin = 20u32;
+                    let bottom_margin = 56u32;
                     let x = screen
                         .width
                         .saturating_sub(win_size.width + right_margin) as i32;
@@ -631,6 +1135,7 @@ pub fn run() {
             get_subsystem_status,
             get_work_insights,
             set_maya_state,
+            set_compact_mode,
             activate_maya_background,
             pause_maya,
             resume_maya,
@@ -639,6 +1144,12 @@ pub fn run() {
             clear_chat_history,
             chat_with_maya,
             run_deep_research,
+            start_live_voice,
+            send_live_audio,
+            stop_live_voice,
+            delete_memory_bank,
+            toggle_cua_enabled,
+            approve_cua_action,
         ])
         .run(tauri::generate_context!())
         .expect("Maya failed to start");
