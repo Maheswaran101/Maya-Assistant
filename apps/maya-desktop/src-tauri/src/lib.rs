@@ -1064,6 +1064,7 @@ pub fn run() {
     let observer = Arc::new(Mutex::new(WorkObserver::load_or_new(OBSERVER_DATA_FILE)));
     let pending_queue = Arc::new(Mutex::new(OfflineMemoryQueue::load_or_new(PENDING_DATA_FILE)));
 
+    let memory_init = memory.clone();
     tauri::Builder::default()
         .manage(AppState {
             runtime: Mutex::new(runtime),
@@ -1092,9 +1093,14 @@ pub fn run() {
             MacosLauncher::LaunchAgent,
             Some(vec!["--background"]),
         ))
-        .setup(|app| {
+        .setup(move |app| {
             // Enable auto-start on laptop boot so Maya is always ready in the background.
             let _ = app.autolaunch().enable();
+            // Auto-create all 6 Hindsight memory banks if Docker Hindsight is reachable.
+            let mem = memory_init.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = mem.ensure_all_banks().await;
+            });
 
             if let Some(window) = app.get_webview_window("main") {
                 if let (Ok(Some(monitor)), Ok(win_size)) =

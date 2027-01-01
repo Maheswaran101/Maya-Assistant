@@ -36,6 +36,28 @@ impl MemoryCategory {
             MemoryCategory::Insights => "maya-insights",
         }
     }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            MemoryCategory::Profile => "Maya Profile",
+            MemoryCategory::Projects => "Maya Projects",
+            MemoryCategory::Knowledge => "Maya Knowledge",
+            MemoryCategory::Struggles => "Maya Struggles",
+            MemoryCategory::Research => "Maya Research",
+            MemoryCategory::Insights => "Maya Insights",
+        }
+    }
+
+    pub fn mission(self) -> &'static str {
+        match self {
+            MemoryCategory::Profile => "Store Mahes's technical interests, language preferences (English, Tamil, Tanglish), and working style.",
+            MemoryCategory::Projects => "Store project architecture, goals, code/window activity summaries, and decisions.",
+            MemoryCategory::Knowledge => "Store technical concepts learned and clear explanations.",
+            MemoryCategory::Struggles => "Store recurring errors, blockers, and technical difficulties with evidence.",
+            MemoryCategory::Research => "Store AI/ML papers, models, GitHub repositories, and discoveries.",
+            MemoryCategory::Insights => "Store evidence-based patterns, learning recommendations, and proactive suggestions.",
+        }
+    }
 }
 
 /// Memory record stored or recalled from Hindsight.
@@ -64,7 +86,7 @@ pub struct HindsightClient {
 impl HindsightClient {
     pub fn new(base_url: impl Into<String>) -> Self {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
@@ -84,6 +106,36 @@ impl HindsightClient {
             Ok(resp) => resp.status().is_success(),
             Err(_) => false,
         }
+    }
+
+    /// Creates or updates a single Hindsight memory bank (`PUT /v1/default/banks/{bank_id}`).
+    pub async fn ensure_bank(&self, category: MemoryCategory) -> Result<(), MemoryError> {
+        let url = format!("{}/v1/default/banks/{}", self.base_url, category.bank_id());
+        let body = json!({
+            "name": category.display_name(),
+            "mission": category.mission()
+        });
+        let resp = self.http.put(url).json(&body).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let err_body = resp.text().await.unwrap_or_default();
+            return Err(MemoryError::Api {
+                status: status.as_u16(),
+                body: err_body,
+            });
+        }
+        Ok(())
+    }
+
+    /// Ensures all 6 Maya memory banks exist in Hindsight. Returns count created/verified.
+    pub async fn ensure_all_banks(&self) -> usize {
+        let mut ok_count = 0usize;
+        for category in MemoryCategory::ALL {
+            if self.ensure_bank(category).await.is_ok() {
+                ok_count += 1;
+            }
+        }
+        ok_count
     }
 
     /// Builds a secret-redacted Hindsight retain payload.
