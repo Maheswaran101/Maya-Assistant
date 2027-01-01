@@ -939,7 +939,7 @@ async fn send_live_audio(state: State<'_, AppState>, pcm16_base64: String) -> Re
             .map_err(|_| "failed to lock RNNoise denoiser".to_string())?;
         match den.denoise_pcm16_base64(&pcm16_base64) {
             Some(clean) => {
-                let fwd = den.should_forward_speech(clean.vad_probability, 0.45);
+                let fwd = den.should_forward_speech(clean.vad_probability, 0.30);
                 (Some(clean), fwd)
             }
             None => (None, false),

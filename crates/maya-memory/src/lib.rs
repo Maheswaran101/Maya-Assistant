@@ -228,26 +228,39 @@ impl HindsightClient {
         Ok(())
     }
 
-    /// Recalls relevant memories across core banks and formats a concise prompt block.
-    /// Returns an empty string gracefully when Hindsight is unreachable.
+    /// Recalls relevant memories across core banks in parallel with a tight timeout
+    /// so memory lookup never delays chat or Gemini Live startup.
     pub async fn recall_context_block(&self, query: &str, per_bank: usize) -> String {
-        let banks = [
-            MemoryCategory::Projects,
-            MemoryCategory::Struggles,
-            MemoryCategory::Knowledge,
-            MemoryCategory::Research,
-        ];
-        let mut lines = Vec::new();
-        for bank in banks {
-            if let Ok(items) = self.recall(bank, query, per_bank).await {
-                for item in items {
-                    let trimmed = item.trim();
-                    if !trimmed.is_empty() {
-                        lines.push(format!("[{}] {}", bank.bank_id(), trimmed));
+        let lookup = async {
+            let (r1, r2, r3, r4) = tokio::join!(
+                self.recall(MemoryCategory::Projects, query, per_bank),
+                self.recall(MemoryCategory::Struggles, query, per_bank),
+                self.recall(MemoryCategory::Knowledge, query, per_bank),
+                self.recall(MemoryCategory::Research, query, per_bank),
+            );
+            let pairs = [
+                (MemoryCategory::Projects, r1),
+                (MemoryCategory::Struggles, r2),
+                (MemoryCategory::Knowledge, r3),
+                (MemoryCategory::Research, r4),
+            ];
+            let mut lines = Vec::new();
+            for (bank, res) in pairs {
+                if let Ok(items) = res {
+                    for item in items {
+                        let trimmed = item.trim();
+                        if !trimmed.is_empty() {
+                            lines.push(format!("[{}] {}", bank.bank_id(), trimmed));
+                        }
                     }
                 }
             }
-        }
+            lines
+        };
+
+        let lines = tokio::time::timeout(Duration::from_millis(700), lookup)
+            .await
+            .unwrap_or_default();
         if lines.is_empty() {
             String::new()
         } else {
