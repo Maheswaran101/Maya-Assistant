@@ -499,6 +499,7 @@ async function handleActivate() {
       "Vaazhkkai oru vattam da!",
       "Chumma adhirudhulla!",
       "Singam eppovum thaniya thaan varum!",
+      "Enaku thaa Maya irukaala!",
     ];
     const line = dialogues[Math.floor(Math.random() * dialogues.length)];
     render(`Hi Mahes! "${line}"`);

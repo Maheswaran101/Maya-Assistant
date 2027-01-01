@@ -844,6 +844,7 @@ async fn start_live_voice(app: AppHandle, state: State<'_, AppState>) -> Result<
         "Kadavul irukkaan Kumaru!",
         "Vandha vettuvom, ponadhapatti kavalai illa!",
         "Singam eppovum thaniya thaan varum!",
+        "Enaku thaa Maya irukaala!",
     ];
     let idx = (now_unix_secs() as usize) % STARTUP_DIALOGUES.len();
     let dialogue = STARTUP_DIALOGUES[idx];
