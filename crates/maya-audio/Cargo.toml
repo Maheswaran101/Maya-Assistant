@@ -4,7 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "CPU-friendly VAD, adaptive noise suppression, and PCM16 helpers for Maya Assistant."
+description = "CPU-friendly RNNoise (nnnoiseless), VAD, adaptive noise suppression, and PCM16 helpers."
 
 [dependencies]
 serde.workspace = true
+base64 = "0.22"
+nnnoiseless = "0.5"

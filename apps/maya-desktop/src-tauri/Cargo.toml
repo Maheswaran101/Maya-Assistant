@@ -22,6 +22,7 @@ maya-core = { path = "../../../crates/maya-core" }
 maya-security = { path = "../../../crates/maya-security" }
 maya-language = { path = "../../../crates/maya-language" }
 maya-gemini = { path = "../../../crates/maya-gemini" }
+maya-audio = { path = "../../../crates/maya-audio" }
 maya-live-voice = { path = "../../../crates/maya-live-voice" }
 maya-research = { path = "../../../crates/maya-research" }
 maya-memory = { path = "../../../crates/maya-memory" }

@@ -1,4 +1,5 @@
 use futures_util::{SinkExt, StreamExt};
+use maya_audio::RnnoisePipeline;
 use maya_core::{MayaConfig, MayaState, RuntimeSnapshot};
 use maya_cua::{DryRunCuaDriver, GuardedCuaExecutor};
 use maya_gemini::{
@@ -45,6 +46,7 @@ pub struct AppState {
     pub observer: Arc<Mutex<WorkObserver>>,
     pub scheduler: Mutex<SchedulerHandle>,
     pub live_bridge: Mutex<Option<LiveBridge>>,
+    pub denoiser: Mutex<RnnoisePipeline>,
     pub approved_folders: Vec<PathBuf>,
     pub research_topics: Vec<String>,
     pub research_interval_minutes: u64,
@@ -640,6 +642,9 @@ async fn start_live_voice(app: AppHandle, state: State<'_, AppState>) -> Result<
     if let Ok(mut guard) = state.live_bridge.lock() {
         *guard = Some(LiveBridge { audio_tx, stop_tx });
     }
+    if let Ok(mut den) = state.denoiser.lock() {
+        den.reset();
+    }
     if let Ok(mut rt) = state.runtime.lock() {
         rt.set_state(MayaState::Listening);
     }
@@ -730,7 +735,19 @@ async fn start_live_voice(app: AppHandle, state: State<'_, AppState>) -> Result<
 }
 
 #[tauri::command]
-async fn send_live_audio(state: State<'_, AppState>, pcm16_base64: String) -> Result<(), String> {
+async fn send_live_audio(state: State<'_, AppState>, pcm16_base64: String) -> Result<f32, String> {
+    let denoised = {
+        let mut den = state
+            .denoiser
+            .lock()
+            .map_err(|_| "failed to lock RNNoise denoiser".to_string())?;
+        den.denoise_pcm16_base64(&pcm16_base64)
+    };
+
+    let Some(clean) = denoised else {
+        return Ok(0.0);
+    };
+
     let tx = state
         .live_bridge
         .lock()
@@ -738,9 +755,9 @@ async fn send_live_audio(state: State<'_, AppState>, pcm16_base64: String) -> Re
         .as_ref()
         .map(|b| b.audio_tx.clone());
     if let Some(sender) = tx {
-        let _ = sender.try_send(pcm16_base64);
+        let _ = sender.try_send(clean.pcm16_base64);
     }
-    Ok(())
+    Ok(clean.vad_probability)
 }
 
 #[tauri::command]
@@ -749,6 +766,9 @@ fn stop_live_voice(state: State<'_, AppState>) -> Result<(), String> {
         if let Some(bridge) = guard.take() {
             let _ = bridge.stop_tx.send(true);
         }
+    }
+    if let Ok(mut den) = state.denoiser.lock() {
+        den.reset();
     }
     Ok(())
 }
@@ -803,6 +823,7 @@ pub fn run() {
             observer,
             scheduler: Mutex::new(SchedulerHandle::new()),
             live_bridge: Mutex::new(None),
+            denoiser: Mutex::new(RnnoisePipeline::new()),
             approved_folders,
             research_topics: config.research.topics,
             research_interval_minutes: config.research.interval_minutes,
