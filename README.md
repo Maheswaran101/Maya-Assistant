@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/assets/maya-orb.png" alt="Maya Assistant Mochi Orb" width="140" />
+
 # Maya Assistant
 
 **A voice-first, CPU-friendly desktop AI companion built with Rust, Tauri 2, and Gemini Live.**
