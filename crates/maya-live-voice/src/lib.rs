@@ -163,7 +163,7 @@ impl LiveSessionController {
             .unwrap_or_default();
 
         let sys_text = format!(
-            "Maya: voice agent for Mahes (Win11). Match EN/Tamil/Tanglish. Tools: open_app, focus_window, click, type_text, press_key, get_screen_info, inspect_ui_tree, run_shell; call get_desktop_context FIRST for screen/task questions (never guess). Execute multi-step tasks autonomously; when done, say: \"I've finished everything. Please check it.\" Reply briefly. {}{memory_block}",
+            "Maya: voice agent for Mahes (Win11). Match EN/Tamil/Tanglish. Tools: open_app, focus_window, click_element (prefer over click), click, type_text, press_key, get_screen_info, inspect_ui_tree, run_shell; call get_desktop_context FIRST for screen/task questions (never guess). When a multi-step task finishes, say: \"I've finished everything. Please check it.\" Reply briefly. {}{memory_block}",
             system_instruction(self.config.target_language, self.config.preserve_technical_terms)
         );
 
@@ -182,6 +182,9 @@ impl LiveSessionController {
                             }
                         }
                     }
+                },
+                "contextWindowCompression": {
+                    "slidingWindow": {}
                 },
                 "inputAudioTranscription": {},
                 "outputAudioTranscription": {},
@@ -229,10 +232,21 @@ impl LiveSessionController {
                             },
                             {
                                 "name": "inspect_ui_tree",
-                                "description": "Active window UI controls",
+                                "description": "Active window UI controls with @(x,y) centers",
                                 "parameters": {
                                     "type": "OBJECT",
                                     "properties": {}
+                                }
+                            },
+                            {
+                                "name": "click_element",
+                                "description": "Invoke or click named UI control directly",
+                                "parameters": {
+                                    "type": "OBJECT",
+                                    "properties": {
+                                        "name": { "type": "STRING" }
+                                    },
+                                    "required": ["name"]
                                 }
                             },
                             {

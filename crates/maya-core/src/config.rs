@@ -69,6 +69,24 @@ pub struct AppConfig {
     pub fallback_shortcut: String,
     #[serde(default = "default_stop_shortcut")]
     pub emergency_stop_shortcut: String,
+    #[serde(default = "default_startup_dialogues")]
+    pub startup_dialogues: Vec<String>,
+}
+
+fn default_startup_dialogues() -> Vec<String> {
+    vec![
+        "Naan oru thadava sonna, nooru thadava sonna maadhiri!".to_string(),
+        "En vazhi, thani vazhi!".to_string(),
+        "I am waiting!".to_string(),
+        "Oru katha sollattuma sir?".to_string(),
+        "Vaazhkkai oru vattam da!".to_string(),
+        "Nammala mudiyadha vishayam onnum illa!".to_string(),
+        "Chumma adhirudhulla!".to_string(),
+        "Kadavul irukkaan Kumaru!".to_string(),
+        "Vandha vettuvom, ponadhapatti kavalai illa!".to_string(),
+        "Singam eppovum thaniya thaan varum!".to_string(),
+        "Enaku thaa Maya irukaala!".to_string(),
+    ]
 }
 
 impl Default for AppConfig {
@@ -79,6 +97,7 @@ impl Default for AppConfig {
             global_shortcut: default_shortcut(),
             fallback_shortcut: default_fallback_shortcut(),
             emergency_stop_shortcut: default_stop_shortcut(),
+            startup_dialogues: default_startup_dialogues(),
         }
     }
 }

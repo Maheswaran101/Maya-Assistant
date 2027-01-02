@@ -4,6 +4,19 @@ mascot = "mochi"
 global_shortcut = "Ctrl+Space"
 fallback_shortcut = "Ctrl+Shift+Space"
 emergency_stop_shortcut = "Ctrl+Shift+Escape"
+startup_dialogues = [
+  "Naan oru thadava sonna, nooru thadava sonna maadhiri!",
+  "En vazhi, thani vazhi!",
+  "I am waiting!",
+  "Oru katha sollattuma sir?",
+  "Vaazhkkai oru vattam da!",
+  "Nammala mudiyadha vishayam onnum illa!",
+  "Chumma adhirudhulla!",
+  "Kadavul irukkaan Kumaru!",
+  "Vandha vettuvom, ponadhapatti kavalai illa!",
+  "Singam eppovum thaniya thaan varum!",
+  "Enaku thaa Maya irukaala!",
+]
 
 [gemini]
 # Model IDs stay configurable so you can upgrade without touching Rust code.

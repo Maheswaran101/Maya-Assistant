@@ -62,6 +62,55 @@ pub fn detect_dangerous_command(text: &str) -> Option<&'static str> {
         .find(|pattern| lower.contains(pattern))
 }
 
+const ALLOWED_SHELL_BINARIES: &[&str] = &[
+    "echo",
+    "dir",
+    "ls",
+    "pwd",
+    "cd",
+    "whoami",
+    "date",
+    "time",
+    "hostname",
+    "ver",
+    "type",
+    "cat",
+    "git",
+    "cargo",
+    "rustc",
+    "node",
+    "npm",
+    "python",
+    "python3",
+    "docker",
+    "get-process",
+    "get-startapps",
+    "get-date",
+    "get-childitem",
+];
+
+/// Strict allow-list guard for voice-triggered `run_shell` commands.
+/// Rejects empty strings, command chaining/redirection, destructive patterns,
+/// and any binary not in `ALLOWED_SHELL_BINARIES`.
+pub fn is_allowed_shell_command(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty() || detect_dangerous_command(trimmed).is_some() {
+        return false;
+    }
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, '&' | '|' | ';' | '`' | '$' | '>' | '<' | '\n' | '\r'))
+    {
+        return false;
+    }
+    let first = trimmed
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    ALLOWED_SHELL_BINARIES.contains(&first.as_str())
+}
+
 /// Redacts common API keys and bearer tokens so secrets are never logged or leaked to prompts.
 pub fn redact_secrets(input: &str) -> (String, bool) {
     let mut out = input.to_string();
@@ -190,6 +239,17 @@ mod tests {
         assert!(validate_research_url("http://localhost:8888/admin").is_err());
         assert!(validate_research_url("http://192.168.1.1/router").is_err());
         assert!(validate_research_url("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn allows_only_whitelisted_shell_commands() {
+        assert!(is_allowed_shell_command("echo hello"));
+        assert!(is_allowed_shell_command("git status"));
+        assert!(is_allowed_shell_command("cargo test --workspace"));
+        assert!(!is_allowed_shell_command("echo ok && rm -rf /"));
+        assert!(!is_allowed_shell_command("powershell -enc ABC"));
+        assert!(!is_allowed_shell_command("curl https://example.com"));
+        assert!(!is_allowed_shell_command(""));
     }
 
     #[test]

@@ -165,7 +165,15 @@ while ($win -and $win.Current.ControlType.ProgrammaticName -ne 'ControlType.Wind
 }
 $cond = [System.Windows.Automation.Condition]::TrueCondition
 $items = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond) | Select-Object -First 40
-$items | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName): $($_.Current.Name)" } | Where-Object { $_ -notmatch ':\s*$' }
+$items | ForEach-Object {
+  $n = $_.Current.Name
+  if ($n -and $n.Trim().Length -gt 0) {
+    $r = $_.Current.BoundingRectangle
+    $cx = [int]($r.Left + $r.Width / 2)
+    $cy = [int]($r.Top + $r.Height / 2)
+    "$($_.Current.ControlType.ProgrammaticName): $n @($cx,$cy)"
+  }
+}
 "#;
                     return Self::run_powershell(script);
                 }
@@ -174,6 +182,50 @@ $items | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName): $($_.Curr
                     Err(CuaError::Driver(
                         "UI Automation tree inspection requires Windows host desktop".to_string(),
                     ))
+                }
+            }
+            CuaAction::ClickElement { name } => {
+                let target = Self::validate_app_name(name)?;
+                #[cfg(target_os = "windows")]
+                {
+                    let escaped = target.replace('\'', "''");
+                    let script = format!(
+                        r#"
+Add-Type -AssemblyName UIAutomationClient
+$root = [System.Windows.Automation.AutomationElement]::FocusedElement
+if (-not $root) {{ $root = [System.Windows.Automation.AutomationElement]::RootElement }}
+$win = $root
+while ($win -and $win.Current.ControlType.ProgrammaticName -ne 'ControlType.Window' -and $win.Current.ControlType.ProgrammaticName -ne 'ControlType.Pane') {{
+  $parent = [System.Windows.Automation.TreeWalker]::RawViewWalker.GetParent($win)
+  if (-not $parent -or $parent -eq [System.Windows.Automation.AutomationElement]::RootElement) {{ break }}
+  $win = $parent
+}}
+$cond = [System.Windows.Automation.Condition]::TrueCondition
+$el = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond) | Where-Object {{ $_.Current.Name -like '*{escaped}*' }} | Select-Object -First 1
+if (-not $el) {{ throw 'UI element not found: {escaped}' }}
+$inv = $null
+if ($el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$inv)) {{
+  $inv.Invoke()
+  "Invoked: $($el.Current.Name)"
+}} else {{
+  $r = $el.Current.BoundingRectangle
+  $cx = [int]($r.Left + $r.Width / 2)
+  $cy = [int]($r.Top + $r.Height / 2)
+  Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class M {{ [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y); [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, UIntPtr e); }}'
+  [M]::SetCursorPos($cx, $cy) | Out-Null
+  [M]::mouse_event(0x0002,0,0,0,[UIntPtr]::Zero)
+  [M]::mouse_event(0x0004,0,0,0,[UIntPtr]::Zero)
+  "Clicked: $($el.Current.Name) @($cx,$cy)"
+}}
+"#
+                    );
+                    return Self::run_powershell(&script);
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    Err(CuaError::Driver(format!(
+                        "Clicking UI element '{target}' requires Windows host desktop"
+                    )))
                 }
             }
             CuaAction::OpenApp { name } => {

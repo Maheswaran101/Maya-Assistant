@@ -22,7 +22,8 @@ use maya_observer::{
 use maya_research::{format_briefing_context, EvidenceKind, ResearchBriefing, ResearchEngine};
 use maya_scheduler::{GitChangeTracker, SchedulerHandle};
 use maya_security::{
-    detect_dangerous_command, sanitize_user_input, SecurityPolicy, MAX_INPUT_CHARS,
+    detect_dangerous_command, is_allowed_shell_command, sanitize_user_input, SecurityPolicy,
+    MAX_INPUT_CHARS,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -60,6 +61,7 @@ pub struct AppState {
     pub approved_folders: Vec<PathBuf>,
     pub research_topics: Vec<String>,
     pub research_interval_minutes: u64,
+    pub startup_dialogues: Vec<String>,
     pub security: SecurityPolicy,
     pub cua_armed: Mutex<bool>,
     pub gemini: GeminiClient,
@@ -856,22 +858,13 @@ async fn start_live_voice(app: AppHandle, state: State<'_, AppState>) -> Result<
     .await
     .map_err(|e| e.to_string())?;
 
-    // Immediately greet Mahes aloud with a famous cinema dialogue on activation.
-    const STARTUP_DIALOGUES: &[&str] = &[
-        "Naan oru thadava sonna, nooru thadava sonna maadhiri!",
-        "En vazhi, thani vazhi!",
-        "I am waiting!",
-        "Oru katha sollattuma sir?",
-        "Vaazhkkai oru vattam da!",
-        "Nammala mudiyadha vishayam onnum illa!",
-        "Chumma adhirudhulla!",
-        "Kadavul irukkaan Kumaru!",
-        "Vandha vettuvom, ponadhapatti kavalai illa!",
-        "Singam eppovum thaniya thaan varum!",
-        "Enaku thaa Maya irukaala!",
-    ];
-    let idx = (now_unix_secs() as usize) % STARTUP_DIALOGUES.len();
-    let dialogue = STARTUP_DIALOGUES[idx];
+    // Immediately greet Mahes aloud with a random dialogue from config/maya.toml.
+    let dialogue = if state.startup_dialogues.is_empty() {
+        "Enaku thaa Maya irukaala!".to_string()
+    } else {
+        let idx = (now_unix_secs() as usize) % state.startup_dialogues.len();
+        state.startup_dialogues[idx].clone()
+    };
     let greet_prompt = format!(
         "Mahes just turned you ON. Immediately greet him aloud in one energetic line saying: 'Hi Mahes! {dialogue}' and nothing else, then listen."
     );
@@ -1018,6 +1011,18 @@ async fn start_live_voice(app: AppHandle, state: State<'_, AppState>) -> Result<
                                                             Err(e) => json!({ "ok": false, "error": e.to_string() }),
                                                         }
                                                     }
+                                                    "click_element" => {
+                                                        let el_name = args.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                                        let res = tokio::task::spawn_blocking(move || {
+                                                            let driver = NativeCuaDriver::new();
+                                                            maya_cua::CuaDriver::execute(&driver, &CuaAction::ClickElement { name: el_name })
+                                                        }).await;
+                                                        match res {
+                                                            Ok(Ok(r)) => json!({ "ok": r.success, "message": r.message }),
+                                                            Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+                                                            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                                                        }
+                                                    }
                                                     "click" => {
                                                         let x = args.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
                                                         let y = args.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
@@ -1059,6 +1064,8 @@ async fn start_live_voice(app: AppHandle, state: State<'_, AppState>) -> Result<
                                                         let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                                         if let Some(reason) = detect_dangerous_command(&command) {
                                                             json!({ "ok": false, "error": format!("Blocked unsafe command: {reason}") })
+                                                        } else if !is_allowed_shell_command(&command) {
+                                                            json!({ "ok": false, "error": "Command not in allow-list (safe dev/info commands only)." })
                                                         } else {
                                                             let res = tokio::task::spawn_blocking(move || {
                                                                 let driver = NativeCuaDriver::new();
@@ -1130,7 +1137,7 @@ async fn send_live_audio(state: State<'_, AppState>, pcm16_base64: String) -> Re
             .map_err(|_| "failed to lock RNNoise denoiser".to_string())?;
         match den.denoise_pcm16_base64(&pcm16_base64) {
             Some(clean) => {
-                let fwd = den.should_forward_speech(clean.vad_probability, 0.30);
+                let fwd = den.should_forward_speech_adaptive(clean.vad_probability);
                 (Some(clean), fwd)
             }
             None => (None, false),
@@ -1303,6 +1310,7 @@ pub fn run() {
             approved_folders,
             research_topics: config.research.topics,
             research_interval_minutes: config.research.interval_minutes,
+            startup_dialogues: config.app.startup_dialogues,
             security,
             cua_armed: Mutex::new(config.security.cua_enabled_by_default),
             gemini,

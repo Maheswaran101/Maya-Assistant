@@ -25,6 +25,9 @@ pub struct RnnoisePipeline {
     state: Box<DenoiseState<'static>>,
     pending_48k: Vec<f32>,
     speech_hangover: u8,
+    noise_count: u32,
+    noise_mean: f32,
+    noise_m2: f32,
 }
 
 impl Default for RnnoisePipeline {
@@ -39,14 +42,50 @@ impl RnnoisePipeline {
             state: DenoiseState::new(),
             pending_48k: Vec::with_capacity(RNNOISE_FRAME_SIZE * 2),
             speech_hangover: 0,
+            noise_count: 0,
+            noise_mean: 0.0,
+            noise_m2: 0.0,
         }
     }
 
-    /// Clears buffered samples when pausing or starting a fresh voice session.
+    /// Clears buffered samples and calibration stats when pausing or starting a fresh voice session.
     pub fn reset(&mut self) {
         self.pending_48k.clear();
         self.speech_hangover = 0;
+        self.noise_count = 0;
+        self.noise_mean = 0.0;
+        self.noise_m2 = 0.0;
         self.state = DenoiseState::new();
+    }
+
+    /// Computes an adaptive VAD threshold (`μ + k·σ`) from observed ambient non-speech frames,
+    /// clamped to `[0.22, 0.72]`. Falls back to `0.30` before calibration stabilizes.
+    pub fn adaptive_threshold(&self, k_sigma: f32) -> f32 {
+        if self.noise_count < 10 {
+            return 0.30;
+        }
+        let variance = (self.noise_m2 / (self.noise_count - 1) as f32).max(0.0);
+        let sigma = variance.sqrt();
+        (self.noise_mean + k_sigma * sigma).clamp(0.22, 0.72)
+    }
+
+    /// Updates the running ambient noise-floor estimate (Welford's online algorithm)
+    /// and gates speech using the adaptive threshold (`μ + 2.5·σ`) with 12-frame hangover.
+    pub fn should_forward_speech_adaptive(&mut self, vad_probability: f32) -> bool {
+        let threshold = self.adaptive_threshold(2.5);
+        let is_speech = vad_probability >= threshold;
+
+        // Only update the noise floor on non-speech frames (capped to keep stats responsive).
+        if !is_speech && self.noise_count < 500 {
+            self.noise_count += 1;
+            let n = self.noise_count as f32;
+            let delta = vad_probability - self.noise_mean;
+            self.noise_mean += delta / n;
+            let delta2 = vad_probability - self.noise_mean;
+            self.noise_m2 += delta * delta2;
+        }
+
+        self.should_forward_speech(vad_probability, threshold)
     }
 
     /// Returns `true` when this denoised chunk likely contains near-field user speech
@@ -149,5 +188,20 @@ mod tests {
             assert!(pipe.should_forward_speech(0.1, 0.45));
         }
         assert!(!pipe.should_forward_speech(0.1, 0.45));
+    }
+
+    #[test]
+    fn adaptive_threshold_calibrates_from_ambient_noise() {
+        let mut pipe = RnnoisePipeline::new();
+        assert!((pipe.adaptive_threshold(2.5) - 0.30).abs() < 1e-4);
+
+        for i in 0..20 {
+            let ambient = if i % 2 == 0 { 0.14 } else { 0.18 };
+            assert!(!pipe.should_forward_speech_adaptive(ambient));
+        }
+
+        let thr = pipe.adaptive_threshold(2.5);
+        assert!((0.22..=0.30).contains(&thr), "unexpected thr={thr}");
+        assert!(pipe.should_forward_speech_adaptive(0.85));
     }
 }
