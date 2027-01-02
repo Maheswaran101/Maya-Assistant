@@ -36,6 +36,7 @@ export interface MayaChatReply {
   grounding_sources: GroundingSource[];
   function_calls: Array<{ name: string; args: unknown }>;
   guardrail_note?: string | null;
+  recalled_memory: boolean;
 }
 
 export interface ResearchItem {

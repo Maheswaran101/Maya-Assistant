@@ -12,10 +12,15 @@ export function downsampleToPcm16Base64(
   const ratio = inputRate / targetRate;
   const outLen = Math.max(1, Math.floor(input.length / ratio));
   const pcm = new Int16Array(outLen);
+  const lastIdx = input.length - 1;
   for (let i = 0; i < outLen; i++) {
-    const idx = Math.min(input.length - 1, Math.floor(i * ratio));
-    const sample = Math.max(-1, Math.min(1, input[idx]));
-    pcm[i] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
+    const pos = i * ratio;
+    const idx0 = Math.min(lastIdx, Math.floor(pos));
+    const idx1 = Math.min(lastIdx, idx0 + 1);
+    const frac = pos - idx0;
+    const interpolated = input[idx0] * (1 - frac) + input[idx1] * frac;
+    const sample = Math.max(-1, Math.min(1, interpolated));
+    pcm[i] = Math.round(sample * 0x7fff);
   }
 
   const bytes = new Uint8Array(pcm.buffer);

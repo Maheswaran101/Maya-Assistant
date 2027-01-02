@@ -50,7 +50,16 @@ impl MayaConfig {
     pub fn load_or_default(path: impl AsRef<Path>) -> Self {
         let p = path.as_ref();
         if p.exists() {
-            Self::load_from_file(p).unwrap_or_default()
+            match Self::load_from_file(p) {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    eprintln!(
+                        "[maya-core] WARNING: failed to load config '{}': {err}; using defaults",
+                        p.display()
+                    );
+                    Self::default()
+                }
+            }
         } else {
             Self::default()
         }
@@ -192,7 +201,7 @@ impl Default for ResearchConfig {
 pub struct SecurityConfig {
     #[serde(default = "default_true")]
     pub require_approval_for_consequential_actions: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub cua_enabled_by_default: bool,
 }
 
@@ -300,5 +309,6 @@ live_model = "gemini-live-1"
         assert_eq!(cfg.app.global_shortcut, "Ctrl+Shift+Space");
         assert_eq!(cfg.app.name, "Maya");
         assert_eq!(cfg.memory.hindsight_url, "http://localhost:18888");
+        assert!(cfg.security.cua_enabled_by_default);
     }
 }

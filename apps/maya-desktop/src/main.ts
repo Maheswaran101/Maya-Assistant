@@ -15,6 +15,8 @@ let audioCtx: AudioContext | null = null;
 let processorNode: ScriptProcessorNode | null = null;
 let vadTimer: number | null = null;
 let liveUnlisten: (() => void) | null = null;
+let lastAudioSendErrorAt = 0;
+let liveToastTimer: number | null = null;
 const pcmPlayer = new Pcm24kPlayer();
 
 // Pure voice-only floating mascot orb: no chat panel, no mini popup.
@@ -29,11 +31,42 @@ app.innerHTML = `
         state="idle"
         title="Click: Voice ON/OFF · Drag: move · Stop: Ctrl+Shift+Esc"
       ></wobnimo-mascot>
+      <div
+        id="live-toast"
+        role="status"
+        aria-live="polite"
+        hidden
+        style="position:fixed;left:6px;right:6px;bottom:4px;padding:4px 7px;border-radius:8px;font-size:10px;line-height:1.25;text-align:center;color:#fecaca;background:rgba(127,29,29,0.92);border:1px solid rgba(248,113,113,0.6);box-shadow:0 4px 12px rgba(0,0,0,0.45);pointer-events:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;z-index:10;"
+      ></div>
     </section>
   </main>
 `;
 
 const mascot = document.querySelector("#mascot")!;
+const liveToast = document.querySelector<HTMLDivElement>("#live-toast")!;
+
+function showLiveError(message: string) {
+  console.error("[maya:live]", message);
+  liveToast.textContent = message;
+  liveToast.title = message;
+  liveToast.hidden = false;
+  if (liveToastTimer !== null) {
+    window.clearTimeout(liveToastTimer);
+  }
+  liveToastTimer = window.setTimeout(() => {
+    liveToast.hidden = true;
+    liveToastTimer = null;
+  }, 6000);
+}
+
+function clearLiveError() {
+  if (liveToastTimer !== null) {
+    window.clearTimeout(liveToastTimer);
+    liveToastTimer = null;
+  }
+  liveToast.hidden = true;
+  liveToast.textContent = "";
+}
 
 function render(tooltip?: string) {
   mascot.setAttribute("state", currentState);
@@ -98,13 +131,30 @@ async function startVoiceCapture() {
         kind: string;
         data?: string;
         text?: string;
+        time_left?: string | null;
       }>("maya://live-event", (evt) => {
         const payload = evt.payload;
         if (!payload) return;
-        if (payload.kind === "audio_base64" && payload.data) {
+        if (payload.kind === "setup_complete") {
+          console.debug("[maya:live] setup_complete");
+          clearLiveError();
+          if (micActive && !paused) {
+            currentState = "listening";
+            render("Maya connected — listening");
+          }
+        } else if (payload.kind === "audio_base64" && payload.data) {
           currentState = "speaking";
           render();
           pcmPlayer.playBase64(payload.data);
+        } else if (payload.kind === "input_transcript" && payload.text) {
+          console.debug("[maya:live] user:", payload.text);
+          render(`You: ${payload.text.slice(0, 100)}`);
+        } else if (payload.kind === "output_transcript" && payload.text) {
+          console.debug("[maya:live] maya:", payload.text);
+          render(`Maya: ${payload.text.slice(0, 100)}`);
+        } else if (payload.kind === "text_delta" && payload.text) {
+          console.debug("[maya:live] text:", payload.text);
+          render(`Maya: ${payload.text.slice(0, 100)}`);
         } else if (payload.kind === "interrupted") {
           pcmPlayer.flush();
           currentState = "listening";
@@ -118,20 +168,24 @@ async function startVoiceCapture() {
             render();
           }
         } else if (payload.kind === "go_away") {
+          const detail = payload.time_left
+            ? `Voice disconnected: ${payload.time_left}`
+            : "Voice disconnected — click to reconnect";
           stopVoiceCapture();
           currentState = "error";
-          render("Maya voice disconnected — click to reconnect");
+          render(detail);
+          showLiveError(detail);
         }
       });
 
       await invokeBackend("start_live_voice");
     }
 
-    // Hardware/browser AEC + noise suppression + AGC (CPU-friendly).
+    // Hardware/browser AEC + AGC; disable duplicate noiseSuppression because Rust runs RNNoise.
     micStream = await navigator.mediaDevices.getUserMedia({
       audio: {
         echoCancellation: true,
-        noiseSuppression: true,
+        noiseSuppression: false,
         autoGainControl: true,
         channelCount: 1,
       },
@@ -152,7 +206,13 @@ async function startVoiceCapture() {
         const input = evt.inputBuffer.getChannelData(0);
         const b64 = downsampleToPcm16Base64(input, sampleRate, 16000);
         void invokeBackend("send_live_audio", { pcm16Base64: b64 }).catch(
-          () => {},
+          (err) => {
+            const now = Date.now();
+            if (now - lastAudioSendErrorAt >= 5000) {
+              lastAudioSendErrorAt = now;
+              console.error("[maya:live] send_live_audio failed:", err);
+            }
+          },
         );
       };
       source.connect(processorNode);
@@ -160,6 +220,7 @@ async function startVoiceCapture() {
       silentGain.connect(audioCtx.destination);
     }
 
+    clearLiveError();
     micActive = true;
     currentState = "listening";
     render("Maya is listening (Search + CUA + Auto EN/தமிழ்/Tanglish ON)");
@@ -172,7 +233,13 @@ async function startVoiceCapture() {
         sum += samples[i] * samples[i];
       }
       const rms = Math.sqrt(sum / samples.length);
-      if (currentState !== "speaking" && currentState !== "working" && !paused) {
+      if (
+        currentState !== "speaking" &&
+        currentState !== "working" &&
+        currentState !== "thinking" &&
+        currentState !== "error" &&
+        !paused
+      ) {
         const next: MayaState = rms >= 0.025 ? "listening" : "idle";
         if (currentState !== next) {
           currentState = next;
@@ -181,9 +248,11 @@ async function startVoiceCapture() {
       }
     }, 80);
   } catch (err) {
+    const msg = `Voice error: ${String(err)}`;
     stopVoiceCapture();
     currentState = "error";
-    render(`Voice error: ${String(err)}`);
+    render(msg);
+    showLiveError(msg);
   }
 }
 
@@ -205,8 +274,6 @@ async function handleToggleMaya() {
   currentState = "thinking";
   render("Maya starting...");
   try {
-    // Always keep CUA armed and Auto language mode ON.
-    await invokeBackend("toggle_cua_enabled", { enabled: true }).catch(() => {});
     const snap = await invokeBackend<RuntimeSnapshot>("activate_maya_background");
     if (snap) {
       applySnapshot(snap);
@@ -218,8 +285,10 @@ async function handleToggleMaya() {
     }
     await startVoiceCapture();
   } catch (err) {
+    const msg = `Maya error: ${String(err)}`;
     currentState = "error";
-    render(`Maya error: ${String(err)}`);
+    render(msg);
+    showLiveError(msg);
   }
 }
 
@@ -290,7 +359,9 @@ async function initDesktopIntegration() {
     // Ctrl+Shift+Esc emergency stop immediately halts voice & CUA.
     await register("Ctrl+Shift+Escape", () => {
       void handleEmergencyStop();
-    }).catch(() => {});
+    }).catch((err) => {
+      console.error("[maya:shortcut] failed to register Ctrl+Shift+Escape:", err);
+    });
 
     // Ctrl+Space shows/hides the floating orb.
     await register("Ctrl+Space", async () => {
@@ -300,7 +371,9 @@ async function initDesktopIntegration() {
         await win.show();
         await win.setFocus();
       }
-    }).catch(() => {});
+    }).catch((err) => {
+      console.error("[maya:shortcut] failed to register Ctrl+Space:", err);
+    });
 
     // Auto-start Maya voice + CUA + Search + desktop monitoring on launch.
     void handleToggleMaya();

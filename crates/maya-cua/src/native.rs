@@ -34,16 +34,43 @@ impl NativeCuaDriver {
         if clean.is_empty() {
             return Err(CuaError::Denied("App name cannot be empty".to_string()));
         }
-        // Prevent command chaining characters in app names.
-        if clean
-            .chars()
-            .any(|c| matches!(c, '&' | '|' | ';' | '`' | '$' | '\n' | '\r' | '"'))
-        {
+        // Prevent command chaining and cmd.exe expansion characters in app names.
+        if clean.chars().any(|c| {
+            matches!(
+                c,
+                '&' | '|' | ';' | '`' | '$' | '\n' | '\r' | '"' | '^' | '%'
+            )
+        }) {
             return Err(CuaError::Denied(format!(
                 "Unsafe characters in app name: '{clean}'"
             )));
         }
         Ok(clean.to_string())
+    }
+
+    fn encode_base64(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((triple >> 6) & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(triple & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
     }
 
     /// Maps common spoken/natural app names to fast Windows targets or URLs.
@@ -69,6 +96,79 @@ impl NativeCuaDriver {
             "spotify" => "spotify:".to_string(),
             _ => raw.trim().to_string(),
         }
+    }
+
+    /// Validates a Windows `SendKeys::SendWait` key expression to prevent PowerShell
+    /// injection and reject control characters or unexpected metacharacters.
+    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+    fn validate_sendkeys_key(key: &str) -> Result<String, CuaError> {
+        const ALLOWED_NAMED_KEYS: &[&str] = &[
+            "ENTER", "TAB", "ESC", "ESCAPE", "BACKSPACE", "BS", "BKSP", "DELETE", "DEL", "UP",
+            "DOWN", "LEFT", "RIGHT", "HOME", "END", "PGUP", "PGDN", "INSERT", "INS", "CAPSLOCK",
+            "NUMLOCK", "SCROLLLOCK", "HELP", "PRTSC", "BREAK", "SPACE", "F1", "F2", "F3", "F4",
+            "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "F13", "F14", "F15", "F16",
+            "ADD", "SUBTRACT", "MULTIPLY", "DIVIDE",
+        ];
+
+        let trimmed = key.trim();
+        if trimmed.is_empty() || trimmed.len() > 32 {
+            return Err(CuaError::Denied(format!(
+                "Invalid key specification length: '{key}'"
+            )));
+        }
+        if trimmed.chars().any(|c| c.is_control()) {
+            return Err(CuaError::Denied(
+                "Control characters are not allowed in key specification".to_string(),
+            ));
+        }
+
+        let mut chars = trimmed.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '{' => {
+                    let mut token = String::new();
+                    let mut closed = false;
+                    for inner in chars.by_ref() {
+                        if inner == '}' {
+                            closed = true;
+                            break;
+                        }
+                        token.push(inner);
+                    }
+                    if !closed || token.is_empty() {
+                        return Err(CuaError::Denied(format!(
+                            "Malformed braced key token in: '{key}'"
+                        )));
+                    }
+                    let mut parts = token.split_whitespace();
+                    let name = parts.next().unwrap_or_default().to_ascii_uppercase();
+                    let valid_repeat = match parts.next() {
+                        None => true,
+                        Some(n) => !n.is_empty() && n.chars().all(|d| d.is_ascii_digit()),
+                    };
+                    if parts.next().is_some()
+                        || !valid_repeat
+                        || !ALLOWED_NAMED_KEYS.contains(&name.as_str())
+                    {
+                        return Err(CuaError::Denied(format!(
+                            "Disallowed SendKeys token '{{{token}}}'"
+                        )));
+                    }
+                }
+                c if c.is_ascii_alphanumeric()
+                    || matches!(
+                        c,
+                        '+' | '^' | '%' | '~' | '(' | ')' | '-' | '=' | ',' | '.' | '/'
+                    ) => {}
+                _ => {
+                    return Err(CuaError::Denied(format!(
+                        "Unsafe character '{ch}' in key specification: '{key}'"
+                    )));
+                }
+            }
+        }
+
+        Ok(trimmed.to_string())
     }
 
     /// Escapes special Windows SendKeys metacharacters (`+^%~(){}[]`) for safe plain-text typing.
@@ -155,24 +255,23 @@ impl CuaDriver for NativeCuaDriver {
                 {
                     let script = r#"
 Add-Type -AssemblyName UIAutomationClient
-$root = [System.Windows.Automation.AutomationElement]::FocusedElement
-if (-not $root) { $root = [System.Windows.Automation.AutomationElement]::RootElement }
-$win = $root
-while ($win -and $win.Current.ControlType.ProgrammaticName -ne 'ControlType.Window' -and $win.Current.ControlType.ProgrammaticName -ne 'ControlType.Pane') {
-  $parent = [System.Windows.Automation.TreeWalker]::RawViewWalker.GetParent($win)
-  if (-not $parent -or $parent -eq [System.Windows.Automation.AutomationElement]::RootElement) { break }
-  $win = $parent
-}
+Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class FW { [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); }'
+$hwnd = [FW]::GetForegroundWindow()
+$win = if ($hwnd -ne [IntPtr]::Zero) { [System.Windows.Automation.AutomationElement]::FromHandle($hwnd) } else { [System.Windows.Automation.AutomationElement]::RootElement }
+if (-not $win) { $win = [System.Windows.Automation.AutomationElement]::RootElement }
+"WINDOW: $($win.Current.Name)"
 $cond = [System.Windows.Automation.Condition]::TrueCondition
-$items = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond) | Select-Object -First 40
-$items | ForEach-Object {
+$items = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond) | Where-Object {
   $n = $_.Current.Name
-  if ($n -and $n.Trim().Length -gt 0) {
-    $r = $_.Current.BoundingRectangle
-    $cx = [int]($r.Left + $r.Width / 2)
-    $cy = [int]($r.Top + $r.Height / 2)
-    "$($_.Current.ControlType.ProgrammaticName): $n @($cx,$cy)"
-  }
+  $n -and $n.Trim().Length -gt 0 -and -not $_.Current.IsOffscreen
+} | Select-Object -First 80
+$items | ForEach-Object {
+  $n = $_.Current.Name.Trim()
+  if ($n.Length -gt 120) { $n = $n.Substring(0, 120) + '...' }
+  $r = $_.Current.BoundingRectangle
+  $cx = [int]($r.Left + $r.Width / 2)
+  $cy = [int]($r.Top + $r.Height / 2)
+  "$($_.Current.ControlType.ProgrammaticName): $n @($cx,$cy)"
 }
 "#;
                     return Self::run_powershell(script);
@@ -192,16 +291,12 @@ $items | ForEach-Object {
                     let script = format!(
                         r#"
 Add-Type -AssemblyName UIAutomationClient
-$root = [System.Windows.Automation.AutomationElement]::FocusedElement
-if (-not $root) {{ $root = [System.Windows.Automation.AutomationElement]::RootElement }}
-$win = $root
-while ($win -and $win.Current.ControlType.ProgrammaticName -ne 'ControlType.Window' -and $win.Current.ControlType.ProgrammaticName -ne 'ControlType.Pane') {{
-  $parent = [System.Windows.Automation.TreeWalker]::RawViewWalker.GetParent($win)
-  if (-not $parent -or $parent -eq [System.Windows.Automation.AutomationElement]::RootElement) {{ break }}
-  $win = $parent
-}}
+Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class FW {{ [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); }}'
+$hwnd = [FW]::GetForegroundWindow()
+$win = if ($hwnd -ne [IntPtr]::Zero) {{ [System.Windows.Automation.AutomationElement]::FromHandle($hwnd) }} else {{ [System.Windows.Automation.AutomationElement]::RootElement }}
+if (-not $win) {{ $win = [System.Windows.Automation.AutomationElement]::RootElement }}
 $cond = [System.Windows.Automation.Condition]::TrueCondition
-$el = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond) | Where-Object {{ $_.Current.Name -like '*{escaped}*' }} | Select-Object -First 1
+$el = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond) | Where-Object {{ $_.Current.Name -like '*{escaped}*' -and -not $_.Current.IsOffscreen }} | Select-Object -First 1
 if (-not $el) {{ throw 'UI element not found: {escaped}' }}
 $inv = $null
 if ($el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$inv)) {{
@@ -233,6 +328,11 @@ if ($el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,
                 let target = Self::resolve_app_target(&app);
                 #[cfg(target_os = "windows")]
                 {
+                    if target.chars().any(|c| matches!(c, '^' | '%')) {
+                        return Err(CuaError::Denied(format!(
+                            "Unsafe command-expansion characters in app target: '{target}'"
+                        )));
+                    }
                     Command::new("cmd")
                         .args(["/C", "start", "", &target])
                         .creation_flags(CREATE_NO_WINDOW)
@@ -320,9 +420,31 @@ if ($el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,
             CuaAction::TypeText { text } => {
                 #[cfg(target_os = "windows")]
                 {
-                    let safe_text = Self::escape_sendkeys_text(text).replace('\'', "''");
+                    // Encode UTF-8 text via base64 so PowerShell never mangles quotes, newlines, or Unicode/Tamil.
+                    let b64 = Self::encode_base64(text.as_bytes());
                     let script = format!(
-                        "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('{safe_text}')"
+                        r#"
+Add-Type -AssemblyName System.Windows.Forms
+$bytes = [Convert]::FromBase64String('{b64}')
+$txt = [System.Text.Encoding]::UTF8.GetString($bytes)
+$prev = $null
+$hadText = $false
+try {{
+  if ([System.Windows.Forms.Clipboard]::ContainsText()) {{
+    $prev = [System.Windows.Forms.Clipboard]::GetText()
+    $hadText = $true
+  }}
+  [System.Windows.Forms.Clipboard]::SetText($txt)
+  Start-Sleep -Milliseconds 120
+  [System.Windows.Forms.SendKeys]::SendWait('^v')
+  Start-Sleep -Milliseconds 120
+  "Typed $($txt.Length) chars via clipboard paste"
+}} finally {{
+  if ($hadText -and $null -ne $prev) {{
+    try {{ [System.Windows.Forms.Clipboard]::SetText($prev) }} catch {{}}
+  }}
+}}
+"#
                     );
                     return Self::run_powershell(&script);
                 }
@@ -335,18 +457,18 @@ if ($el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,
                 }
             }
             CuaAction::PressKey { key } => {
+                let safe_key = Self::validate_sendkeys_key(key)?;
                 #[cfg(target_os = "windows")]
                 {
-                    let escaped = key.replace('\'', "''");
                     let script = format!(
-                        "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('{escaped}')"
+                        "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('{safe_key}')"
                     );
                     return Self::run_powershell(&script);
                 }
                 #[cfg(not(target_os = "windows"))]
                 {
                     Err(CuaError::Driver(format!(
-                        "Key press '{key}' requires Windows host desktop"
+                        "Key press '{safe_key}' requires Windows host desktop"
                     )))
                 }
             }
@@ -363,6 +485,24 @@ mod tests {
         assert!(NativeCuaDriver::validate_app_name("notepad").is_ok());
         assert!(NativeCuaDriver::validate_app_name("notepad && calc").is_err());
         assert!(NativeCuaDriver::validate_app_name("app; rm -rf /").is_err());
+        assert!(NativeCuaDriver::validate_app_name("notepad^calc").is_err());
+        assert!(NativeCuaDriver::validate_app_name("%COMSPEC%").is_err());
+    }
+
+    #[test]
+    fn validates_sendkeys_key_expressions() {
+        assert!(NativeCuaDriver::validate_sendkeys_key("{ENTER}").is_ok());
+        assert!(NativeCuaDriver::validate_sendkeys_key("^c").is_ok());
+        assert!(NativeCuaDriver::validate_sendkeys_key("%{F4}").is_ok());
+        assert!(NativeCuaDriver::validate_sendkeys_key("^+{ESC}").is_ok());
+        assert!(NativeCuaDriver::validate_sendkeys_key("{LEFT 3}").is_ok());
+        assert!(NativeCuaDriver::validate_sendkeys_key("").is_err());
+        assert!(NativeCuaDriver::validate_sendkeys_key("a\nb").is_err());
+        assert!(NativeCuaDriver::validate_sendkeys_key("'{ENTER}'").is_err());
+        assert!(NativeCuaDriver::validate_sendkeys_key("$(whoami)").is_err());
+        assert!(NativeCuaDriver::validate_sendkeys_key("`calc`").is_err());
+        assert!(NativeCuaDriver::validate_sendkeys_key("{UNKNOWN}").is_err());
+        assert!(NativeCuaDriver::validate_sendkeys_key("{ENTER").is_err());
     }
 
     #[test]

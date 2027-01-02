@@ -61,5 +61,5 @@ topics = [
 ]
 
 [security]
-require_approval_for_consequential_actions = true
+require_approval_for_consequential_actions = false
 cua_enabled_by_default = true

@@ -91,7 +91,8 @@ const ALLOWED_SHELL_BINARIES: &[&str] = &[
 
 /// Strict allow-list guard for voice-triggered `run_shell` commands.
 /// Rejects empty strings, command chaining/redirection, destructive patterns,
-/// and any binary not in `ALLOWED_SHELL_BINARIES`.
+/// interpreters executing inline code/untrusted scripts, and any binary not in
+/// `ALLOWED_SHELL_BINARIES`.
 pub fn is_allowed_shell_command(command: &str) -> bool {
     let trimmed = command.trim();
     if trimmed.is_empty() || detect_dangerous_command(trimmed).is_some() {
@@ -103,12 +104,43 @@ pub fn is_allowed_shell_command(command: &str) -> bool {
     {
         return false;
     }
-    let first = trimmed
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    ALLOWED_SHELL_BINARIES.contains(&first.as_str())
+    let mut parts = trimmed.split_whitespace();
+    let first = parts.next().unwrap_or_default().to_ascii_lowercase();
+    if !ALLOWED_SHELL_BINARIES.contains(&first.as_str()) {
+        return false;
+    }
+    let args: Vec<String> = parts.map(|p| p.to_ascii_lowercase()).collect();
+
+    match first.as_str() {
+        // Restrict scripting runtimes to version checks only to prevent inline/script RCE.
+        "python" | "python3" | "node" => {
+            !args.is_empty()
+                && args
+                    .iter()
+                    .all(|a| matches!(a.as_str(), "--version" | "-v"))
+        }
+        // Restrict npm to safe read-only commands.
+        "npm" => match args.first().map(String::as_str) {
+            Some("--version" | "-v" | "version" | "ls" | "list" | "outdated" | "audit" | "view" | "info") => true,
+            Some("config") => matches!(args.get(1).map(String::as_str), Some("get" | "list")),
+            _ => false,
+        },
+        // Restrict docker to safe read-only inspection commands.
+        "docker" => matches!(
+            args.first().map(String::as_str),
+            Some("--version" | "-v" | "version" | "ps" | "images" | "info" | "stats" | "logs" | "inspect")
+        ),
+        // Reject git config/exec override flags that can execute arbitrary commands.
+        "git" => !args.iter().any(|a| {
+            a == "-c"
+                || a.starts_with("-c") && a.contains('=')
+                || a.starts_with("--exec-path")
+                || a.starts_with("--upload-pack")
+                || a.starts_with("--receive-pack")
+                || a == "config"
+        }),
+        _ => true,
+    }
 }
 
 /// Redacts common API keys and bearer tokens so secrets are never logged or leaked to prompts.
@@ -172,6 +204,29 @@ pub fn sanitize_user_input(raw: &str, max_chars: usize) -> SanitizedInput {
     }
 }
 
+fn is_blocked_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.octets()[0] == 0
+}
+
+fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_blocked_ipv4(v4),
+        std::net::IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.to_ipv4_mapped().is_some()
+                || v6.to_ipv4().is_some()
+                || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 unique local
+                || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        }
+    }
+}
+
 /// Validates outbound research URLs to block SSRF against localhost or private networks.
 pub fn validate_research_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
@@ -184,21 +239,33 @@ pub fn validate_research_url(url: &str) -> Result<(), String> {
         .strip_prefix("https://")
         .or_else(|| lower.strip_prefix("http://"))
         .unwrap_or(&lower);
-    let host = after_scheme
-        .split(['/', ':', '?'])
+    let authority = after_scheme
+        .split(['/', '?', '#'])
         .next()
         .unwrap_or_default();
+    // Strip optional userinfo (user:pass@host)
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
 
-    let blocked = host == "localhost"
-        || host == "127.0.0.1"
-        || host == "0.0.0.0"
-        || host == "::1"
-        || host == "[::1]"
-        || host.starts_with("10.")
-        || host.starts_with("192.168.")
-        || host.starts_with("169.254.");
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or_default()
+    } else {
+        host_port.split(':').next().unwrap_or_default()
+    };
 
-    if blocked {
+    if host.is_empty() {
+        return Err("Missing host in research URL".to_string());
+    }
+
+    let normalized_host = host.trim_end_matches('.');
+    let blocked_hostname =
+        normalized_host == "localhost" || normalized_host.ends_with(".localhost");
+
+    let blocked_ip = normalized_host
+        .parse::<std::net::IpAddr>()
+        .map(is_blocked_ip)
+        .unwrap_or(false);
+
+    if blocked_hostname || blocked_ip {
         return Err(format!("Blocked local/private research URL host: '{host}'"));
     }
     Ok(())
@@ -236,8 +303,25 @@ mod tests {
     fn validates_research_urls_against_ssrf() {
         assert!(validate_research_url("https://arxiv.org/abs/1706.03762").is_ok());
         assert!(validate_research_url("http://127.0.0.1:8080/secret").is_err());
-        assert!(validate_research_url("http://localhost:8888/admin").is_err());
+        assert!(validate_research_url("http://127.0.0.2/secret").is_err());
+        assert!(validate_research_url("http://127.1.2.3/secret").is_err());
+        assert!(validate_research_url("http://0.0.0.0/").is_err());
+        assert!(validate_research_url("http://10.0.0.1/internal").is_err());
+        assert!(validate_research_url("http://172.16.0.1/internal").is_err());
+        assert!(validate_research_url("http://172.31.255.254/internal").is_err());
         assert!(validate_research_url("http://192.168.1.1/router").is_err());
+        assert!(validate_research_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(validate_research_url("http://[::1]:8080/secret").is_err());
+        assert!(validate_research_url("http://[::]/").is_err());
+        assert!(validate_research_url("http://[fc00::1]/internal").is_err());
+        assert!(validate_research_url("http://[fd12:3456::1]/internal").is_err());
+        assert!(validate_research_url("http://[fe80::1]/link-local").is_err());
+        assert!(validate_research_url("http://[::ffff:127.0.0.1]/mapped").is_err());
+        assert!(validate_research_url("http://[::ffff:8.8.8.8]/mapped").is_err());
+        assert!(validate_research_url("http://localhost:8888/admin").is_err());
+        assert!(validate_research_url("http://sub.localhost/admin").is_err());
+        assert!(validate_research_url("http://user@127.0.0.1/admin").is_err());
+        assert!(validate_research_url("http://172.32.0.1/public").is_ok());
         assert!(validate_research_url("file:///etc/passwd").is_err());
     }
 
@@ -246,6 +330,16 @@ mod tests {
         assert!(is_allowed_shell_command("echo hello"));
         assert!(is_allowed_shell_command("git status"));
         assert!(is_allowed_shell_command("cargo test --workspace"));
+        assert!(is_allowed_shell_command("python --version"));
+        assert!(is_allowed_shell_command("node --version"));
+        assert!(!is_allowed_shell_command("python -c \"import os\""));
+        assert!(!is_allowed_shell_command("python3 -cprint(1)"));
+        assert!(!is_allowed_shell_command("python evil.py"));
+        assert!(!is_allowed_shell_command("node -e \"console.log(1)\""));
+        assert!(!is_allowed_shell_command("node --eval 1+1"));
+        assert!(!is_allowed_shell_command("npm exec some-pkg"));
+        assert!(!is_allowed_shell_command("docker run alpine sh"));
+        assert!(!is_allowed_shell_command("git -c core.pager=calc log"));
         assert!(!is_allowed_shell_command("echo ok && rm -rf /"));
         assert!(!is_allowed_shell_command("powershell -enc ABC"));
         assert!(!is_allowed_shell_command("curl https://example.com"));

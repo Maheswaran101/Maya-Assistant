@@ -63,12 +63,13 @@ pub struct AppState {
     pub research_interval_minutes: u64,
     pub startup_dialogues: Vec<String>,
     pub security: SecurityPolicy,
-    pub cua_armed: Mutex<bool>,
+    pub cua_armed: Arc<Mutex<bool>>,
     pub gemini: GeminiClient,
     pub research: ResearchEngine,
     pub memory: HindsightClient,
     pub graphify: GraphifyCli,
-    pub cua: GuardedCuaExecutor<NativeCuaDriver>,
+    pub cua: Arc<GuardedCuaExecutor<NativeCuaDriver>>,
+    pub api_key_env: String,
     pub live_model: String,
     pub preserve_technical_terms: bool,
 }
@@ -131,10 +132,13 @@ fn load_env_files() {
 
     for path in candidates {
         if path.exists() {
-            let _ = dotenvy::from_path(path);
+            if let Err(err) = dotenvy::from_path(&path) {
+                eprintln!("[maya:config] failed to load env file '{}': {err}", path.display());
+            }
             return;
         }
     }
+    eprintln!("[maya:config] no .env file found in candidate paths");
 }
 
 fn load_maya_config() -> MayaConfig {
@@ -162,9 +166,11 @@ fn load_maya_config() -> MayaConfig {
 
     for path in candidates {
         if path.exists() {
+            eprintln!("[maya:config] loading config from '{}'", path.display());
             return MayaConfig::load_or_default(path);
         }
     }
+    eprintln!("[maya:config] no config/maya.toml found; using defaults");
     MayaConfig::default()
 }
 
@@ -237,7 +243,7 @@ async fn get_subsystem_status(state: State<'_, AppState>) -> Result<SubsystemSta
         observed_events,
         scheduler_running,
         cua_driver: state.cua.driver_name().to_string(),
-        cua_enabled: state.security.cua_enabled,
+        cua_enabled: state.cua_armed.lock().map(|v| *v).unwrap_or(false),
     })
 }
 
@@ -805,7 +811,7 @@ async fn start_live_voice(app: AppHandle, state: State<'_, AppState>) -> Result<
     let api_key = state
         .gemini
         .api_key()
-        .ok_or_else(|| "GEMINI_API_KEY is not configured in .env".to_string())?
+        .ok_or_else(|| format!("{} is not configured in .env", state.api_key_env))?
         .to_string();
 
     // Stop any previous session before opening a new one.
@@ -844,7 +850,7 @@ async fn start_live_voice(app: AppHandle, state: State<'_, AppState>) -> Result<
     };
     let config = LiveSessionConfig {
         model: state.live_model.clone(),
-        voice_name: "Fola".to_string(),
+        voice_name: LiveSessionConfig::default().voice_name,
         target_language,
         preserve_technical_terms: state.preserve_technical_terms,
         memory_context: combined_context,
@@ -869,7 +875,9 @@ async fn start_live_voice(app: AppHandle, state: State<'_, AppState>) -> Result<
         "Mahes just turned you ON. Immediately greet him aloud in one energetic line saying: 'Hi Mahes! {dialogue}' and nothing else, then listen."
     );
     let greet_json = LiveSessionController::build_text_input_payload(&greet_prompt).to_string();
-    let _ = sink.send(Message::Text(greet_json.into())).await;
+    if let Err(err) = sink.send(Message::Text(greet_json.into())).await {
+        eprintln!("[maya:live] failed to send initial greeting: {err}");
+    }
 
     let (audio_tx, mut audio_rx) = mpsc::channel::<String>(64);
     let (end_tx, mut end_rx) = mpsc::channel::<()>(8);
@@ -893,10 +901,14 @@ async fn start_live_voice(app: AppHandle, state: State<'_, AppState>) -> Result<
     }
 
     let mem = state.memory.clone();
+    let research_arc = state.research.clone();
+    let gemini_arc = state.gemini.clone();
     let app_events = app.clone();
     let active_win_arc = Arc::clone(&state.active_window);
     let recent_wins_arc = Arc::clone(&state.recent_windows);
     let policy_live = state.security.clone();
+    let cua_arc = Arc::clone(&state.cua);
+    let cua_armed_arc = Arc::clone(&state.cua_armed);
     tauri::async_runtime::spawn(async move {
         let mut last_user_text = String::new();
         let mut last_model_text = String::new();
@@ -906,22 +918,42 @@ async fn start_live_voice(app: AppHandle, state: State<'_, AppState>) -> Result<
                 _ = stop_rx.changed() => {
                     if *stop_rx.borrow() {
                         let end_json = LiveSessionController::build_audio_stream_end_payload().to_string();
-                        let _ = sink.send(Message::Text(end_json.into())).await;
-                        let _ = sink.close().await;
+                        if let Err(err) = sink.send(Message::Text(end_json.into())).await {
+                            eprintln!("[maya:live] failed to send audio_stream_end on stop: {err}");
+                        }
+                        if let Err(err) = sink.close().await {
+                            eprintln!("[maya:live] failed to close WS sink on stop: {err}");
+                        }
                         break;
                     }
                 }
                 Some(()) = end_rx.recv() => {
                     let end_json = LiveSessionController::build_audio_stream_end_payload().to_string();
-                    if sink.send(Message::Text(end_json.into())).await.is_err() {
-                        let _ = app_events.emit("maya://live-event", LiveServerEvent::GoAway { time_left: None });
+                    if let Err(err) = sink.send(Message::Text(end_json.into())).await {
+                        eprintln!("[maya:live] failed to send audio_stream_end: {err}");
+                        if let Err(emit_err) = app_events.emit(
+                            "maya://live-event",
+                            LiveServerEvent::GoAway {
+                                time_left: Some(format!("send failed: {err}")),
+                            },
+                        ) {
+                            eprintln!("[maya:live] failed to emit go_away event: {emit_err}");
+                        }
                         break;
                     }
                 }
                 Some(b64) = audio_rx.recv() => {
                     let payload = LiveSessionController::build_audio_input_payload(&b64).to_string();
-                    if sink.send(Message::Text(payload.into())).await.is_err() {
-                        let _ = app_events.emit("maya://live-event", LiveServerEvent::GoAway { time_left: None });
+                    if let Err(err) = sink.send(Message::Text(payload.into())).await {
+                        eprintln!("[maya:live] failed to send audio frame: {err}");
+                        if let Err(emit_err) = app_events.emit(
+                            "maya://live-event",
+                            LiveServerEvent::GoAway {
+                                time_left: Some(format!("audio send failed: {err}")),
+                            },
+                        ) {
+                            eprintln!("[maya:live] failed to emit go_away event: {emit_err}");
+                        }
                         break;
                     }
                 }
@@ -931,7 +963,28 @@ async fn start_live_voice(app: AppHandle, state: State<'_, AppState>) -> Result<
                             let text = match msg {
                                 Message::Text(t) => t.to_string(),
                                 Message::Binary(b) => String::from_utf8_lossy(&b).to_string(),
-                                Message::Close(_) => break,
+                                Message::Close(frame) => {
+                                    let reason = match frame {
+                                        Some(f) => {
+                                            eprintln!(
+                                                "[maya:live] WS closed by server: code={} reason={}",
+                                                f.code, f.reason
+                                            );
+                                            Some(format!("closed ({}): {}", f.code, f.reason))
+                                        }
+                                        None => {
+                                            eprintln!("[maya:live] WS closed by server with no close frame");
+                                            Some("closed by server".to_string())
+                                        }
+                                    };
+                                    if let Err(emit_err) = app_events.emit(
+                                        "maya://live-event",
+                                        LiveServerEvent::GoAway { time_left: reason },
+                                    ) {
+                                        eprintln!("[maya:live] failed to emit go_away on close: {emit_err}");
+                                    }
+                                    break;
+                                }
                                 _ => continue,
                             };
                             if let Ok(raw) = serde_json::from_str::<Value>(&text) {
@@ -944,145 +997,151 @@ async fn start_live_voice(app: AppHandle, state: State<'_, AppState>) -> Result<
                                             last_model_text.push_str(text);
                                         }
                                         LiveServerEvent::ToolCall { name, id, args } => {
-                                            let tool_result = if policy_live.emergency_stop().is_triggered() {
+                                            let armed = cua_armed_arc.lock().map(|v| *v).unwrap_or(false);
+                                            let mut effective_policy = policy_live.clone();
+                                            effective_policy.cua_enabled = armed;
+
+                                            let tool_result = if effective_policy.emergency_stop().is_triggered() {
                                                 json!({ "ok": false, "error": "Emergency stop is active." })
-                                            } else {
-                                                match name.as_str() {
-                                                    "open_app" => {
-                                                        let app_name = args.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                                        let res = tokio::task::spawn_blocking(move || {
-                                                            let driver = NativeCuaDriver::new();
-                                                            maya_cua::CuaDriver::execute(&driver, &CuaAction::OpenApp { name: app_name })
-                                                        }).await;
-                                                        match res {
-                                                            Ok(Ok(r)) => json!({ "ok": r.success, "message": r.message }),
-                                                            Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
-                                                            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                                            } else if name == "get_desktop_context" {
+                                                let mut cur = active_win_arc.lock().map(|g| g.clone()).unwrap_or_default();
+                                                if cur.is_empty() {
+                                                    if let Ok(Some(live_title)) = tokio::task::spawn_blocking(read_active_window_title).await {
+                                                        cur = live_title.clone();
+                                                        if let Ok(mut g) = active_win_arc.lock() {
+                                                            *g = live_title;
                                                         }
                                                     }
-                                                    "focus_window" => {
-                                                        let title = args.get("title_contains").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                                        let res = tokio::task::spawn_blocking(move || {
-                                                            let driver = NativeCuaDriver::new();
-                                                            maya_cua::CuaDriver::execute(&driver, &CuaAction::FocusWindow { title_contains: title })
-                                                        }).await;
-                                                        match res {
-                                                            Ok(Ok(r)) => json!({ "ok": r.success, "message": r.message }),
-                                                            Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
-                                                            Err(e) => json!({ "ok": false, "error": e.to_string() }),
-                                                        }
-                                                    }
-                                                    "inspect_ui_tree" => {
-                                                        let res = tokio::task::spawn_blocking(|| {
-                                                            let driver = NativeCuaDriver::new();
-                                                            maya_cua::CuaDriver::execute(&driver, &CuaAction::InspectUiTree)
-                                                        }).await;
-                                                        match res {
-                                                            Ok(Ok(r)) => json!({ "ok": r.success, "controls": r.message }),
-                                                            Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
-                                                            Err(e) => json!({ "ok": false, "error": e.to_string() }),
-                                                        }
-                                                    }
-                                                    "get_desktop_context" => {
-                                                        let mut cur = active_win_arc.lock().map(|g| g.clone()).unwrap_or_default();
-                                                        if cur.is_empty() {
-                                                            if let Ok(Some(live_title)) = tokio::task::spawn_blocking(read_active_window_title).await {
-                                                                cur = live_title.clone();
-                                                                if let Ok(mut g) = active_win_arc.lock() {
-                                                                    *g = live_title;
-                                                                }
+                                                }
+                                                let recent = recent_wins_arc.lock().map(|g| g.clone()).unwrap_or_default();
+                                                let cua_exec = Arc::clone(&cua_arc);
+                                                let ui_snapshot = match tokio::task::spawn_blocking(move || {
+                                                    cua_exec.run(&CuaAction::InspectUiTree, &effective_policy, true)
+                                                }).await {
+                                                    Ok(Ok(r)) => r.message,
+                                                    Ok(Err(e)) => format!("unavailable: {e}"),
+                                                    Err(e) => format!("unavailable: {e}"),
+                                                };
+                                                json!({
+                                                    "ok": true,
+                                                    "active_window": if cur.is_empty() { "unknown" } else { &cur },
+                                                    "recent_windows": recent,
+                                                    "ui_snapshot": ui_snapshot
+                                                })
+                                            } else if name == "deep_research" {
+                                                let topic = args
+                                                    .get("topic")
+                                                    .and_then(|v| v.as_str())
+                                                    .unwrap_or("")
+                                                    .trim()
+                                                    .to_string();
+                                                if topic.is_empty() {
+                                                    json!({ "ok": false, "error": "Research topic cannot be empty" })
+                                                } else {
+                                                    let cur_win = active_win_arc.lock().map(|g| g.clone()).unwrap_or_default();
+                                                    let briefing = research_arc.quick_briefing(&topic).await;
+                                                    let ctx = format_briefing_context(&briefing);
+                                                    let summary = if gemini_arc.has_api_key() {
+                                                        let sys = format!(
+                                                            "You are Maya doing deep technical research for Mahes. Active window: '{}'. Give practical, step-by-step advice grounded in the sources/search results. Keep it clear and concise.",
+                                                            if cur_win.is_empty() { "unknown" } else { &cur_win }
+                                                        );
+                                                        let opts = GenerateOptions {
+                                                            system_instruction: Some(sys),
+                                                            use_search_grounding: true,
+                                                            function_declarations: Vec::new(),
+                                                            temperature: Some(0.25),
+                                                        };
+                                                        let prompt = if ctx.trim().is_empty() {
+                                                            format!("Research how to solve: {topic}")
+                                                        } else {
+                                                            format!("Problem: {topic}\n\nSources:\n{ctx}")
+                                                        };
+                                                        match gemini_arc.generate(&[ChatMessage::user(prompt)], &opts).await {
+                                                            Ok(resp) => resp.text,
+                                                            Err(err) => {
+                                                                eprintln!("[maya:live] deep_research gemini failed: {err}");
+                                                                ctx
                                                             }
                                                         }
-                                                        let recent = recent_wins_arc.lock().map(|g| g.clone()).unwrap_or_default();
-                                                        json!({
-                                                            "ok": true,
-                                                            "active_window": if cur.is_empty() { "unknown" } else { &cur },
-                                                            "recent_windows": recent
-                                                        })
-                                                    }
-                                                    "get_screen_info" => {
-                                                        let res = tokio::task::spawn_blocking(|| {
-                                                            let driver = NativeCuaDriver::new();
-                                                            maya_cua::CuaDriver::execute(&driver, &CuaAction::GetScreenInfo)
-                                                        }).await;
-                                                        match res {
-                                                            Ok(Ok(r)) => json!({ "ok": r.success, "screen": r.message }),
-                                                            Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
-                                                            Err(e) => json!({ "ok": false, "error": e.to_string() }),
-                                                        }
-                                                    }
-                                                    "click_element" => {
-                                                        let el_name = args.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                                        let res = tokio::task::spawn_blocking(move || {
-                                                            let driver = NativeCuaDriver::new();
-                                                            maya_cua::CuaDriver::execute(&driver, &CuaAction::ClickElement { name: el_name })
-                                                        }).await;
-                                                        match res {
-                                                            Ok(Ok(r)) => json!({ "ok": r.success, "message": r.message }),
-                                                            Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
-                                                            Err(e) => json!({ "ok": false, "error": e.to_string() }),
-                                                        }
-                                                    }
-                                                    "click" => {
-                                                        let x = args.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                                                        let y = args.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                                                        let res = tokio::task::spawn_blocking(move || {
-                                                            let driver = NativeCuaDriver::new();
-                                                            maya_cua::CuaDriver::execute(&driver, &CuaAction::Click { x, y })
-                                                        }).await;
-                                                        match res {
-                                                            Ok(Ok(r)) => json!({ "ok": r.success, "message": r.message }),
-                                                            Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
-                                                            Err(e) => json!({ "ok": false, "error": e.to_string() }),
-                                                        }
-                                                    }
-                                                    "type_text" => {
-                                                        let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                                        let res = tokio::task::spawn_blocking(move || {
-                                                            let driver = NativeCuaDriver::new();
-                                                            maya_cua::CuaDriver::execute(&driver, &CuaAction::TypeText { text })
-                                                        }).await;
-                                                        match res {
-                                                            Ok(Ok(r)) => json!({ "ok": r.success, "message": r.message }),
-                                                            Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
-                                                            Err(e) => json!({ "ok": false, "error": e.to_string() }),
-                                                        }
-                                                    }
-                                                    "press_key" => {
-                                                        let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                                        let res = tokio::task::spawn_blocking(move || {
-                                                            let driver = NativeCuaDriver::new();
-                                                            maya_cua::CuaDriver::execute(&driver, &CuaAction::PressKey { key })
-                                                        }).await;
-                                                        match res {
-                                                            Ok(Ok(r)) => json!({ "ok": r.success, "message": r.message }),
-                                                            Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
-                                                            Err(e) => json!({ "ok": false, "error": e.to_string() }),
-                                                        }
-                                                    }
+                                                    } else {
+                                                        ctx
+                                                    };
+                                                    json!({
+                                                        "ok": true,
+                                                        "topic": topic,
+                                                        "summary": summary,
+                                                        "source_count": briefing.items.len()
+                                                    })
+                                                }
+                                            } else {
+                                                let maybe_action: Result<CuaAction, Value> = match name.as_str() {
+                                                    "open_app" => Ok(CuaAction::OpenApp {
+                                                        name: args.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                    }),
+                                                    "focus_window" => Ok(CuaAction::FocusWindow {
+                                                        title_contains: args.get("title_contains").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                    }),
+                                                    "inspect_ui_tree" => Ok(CuaAction::InspectUiTree),
+                                                    "get_screen_info" => Ok(CuaAction::GetScreenInfo),
+                                                    "click_element" => Ok(CuaAction::ClickElement {
+                                                        name: args.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                    }),
+                                                    "click" => Ok(CuaAction::Click {
+                                                        x: args.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                                                        y: args.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                                                    }),
+                                                    "type_text" => Ok(CuaAction::TypeText {
+                                                        text: args.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                    }),
+                                                    "press_key" => Ok(CuaAction::PressKey {
+                                                        key: args.get("key").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                    }),
                                                     "run_shell" => {
                                                         let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                                         if let Some(reason) = detect_dangerous_command(&command) {
-                                                            json!({ "ok": false, "error": format!("Blocked unsafe command: {reason}") })
+                                                            Err(json!({ "ok": false, "error": format!("Blocked unsafe command: {reason}") }))
                                                         } else if !is_allowed_shell_command(&command) {
-                                                            json!({ "ok": false, "error": "Command not in allow-list (safe dev/info commands only)." })
+                                                            Err(json!({ "ok": false, "error": "Command not in allow-list (safe dev/info commands only)." }))
                                                         } else {
-                                                            let res = tokio::task::spawn_blocking(move || {
-                                                                let driver = NativeCuaDriver::new();
-                                                                maya_cua::CuaDriver::execute(&driver, &CuaAction::RunShell { command })
-                                                            }).await;
-                                                            match res {
-                                                                Ok(Ok(r)) => json!({ "ok": r.success, "output": r.message }),
-                                                                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
-                                                                Err(e) => json!({ "ok": false, "error": e.to_string() }),
-                                                            }
+                                                            Ok(CuaAction::RunShell { command })
                                                         }
                                                     }
-                                                    other => json!({ "ok": false, "error": format!("Unknown tool: {other}") }),
+                                                    other => Err(json!({ "ok": false, "error": format!("Unknown tool: {other}") })),
+                                                };
+
+                                                match maybe_action {
+                                                    Err(err_json) => err_json,
+                                                    Ok(action) => {
+                                                        let cua_exec = Arc::clone(&cua_arc);
+                                                        let tool_name = name.clone();
+                                                        let res = tokio::task::spawn_blocking(move || {
+                                                            cua_exec.run(&action, &effective_policy, false)
+                                                        }).await;
+                                                        match res {
+                                                            Ok(Ok(r)) => match tool_name.as_str() {
+                                                                "inspect_ui_tree" => json!({ "ok": r.success, "controls": r.message }),
+                                                                "get_screen_info" => json!({ "ok": r.success, "screen": r.message }),
+                                                                "run_shell" => json!({ "ok": r.success, "output": r.message }),
+                                                                _ => json!({ "ok": r.success, "message": r.message }),
+                                                            },
+                                                            Ok(Err(maya_cua::CuaError::NeedsApproval(reason))) => {
+                                                                json!({
+                                                                    "ok": false,
+                                                                    "needs_approval": true,
+                                                                    "error": format!("User approval required: {reason}")
+                                                                })
+                                                            }
+                                                            Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+                                                            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                                                        }
+                                                    }
                                                 }
                                             };
                                             let resp_json = LiveSessionController::build_tool_response_payload(id, name, tool_result).to_string();
-                                            let _ = sink.send(Message::Text(resp_json.into())).await;
+                                            if let Err(err) = sink.send(Message::Text(resp_json.into())).await {
+                                                eprintln!("[maya:live] failed to send tool response for '{name}': {err}");
+                                            }
                                         }
                                         LiveServerEvent::TurnComplete => {
                                             if should_retain_conversation(&last_user_text, &last_model_text) {
@@ -1094,11 +1153,13 @@ async fn start_live_voice(app: AppHandle, state: State<'_, AppState>) -> Result<
                                                 );
                                                 let m = mem.clone();
                                                 tokio::spawn(async move {
-                                                    let _ = m.retain(&MemoryRecord {
+                                                    if let Err(err) = m.retain(&MemoryRecord {
                                                         category: cat,
                                                         content,
                                                         source: "maya-live-voice".to_string(),
-                                                    }).await;
+                                                    }).await {
+                                                        eprintln!("[maya:memory] failed to retain voice turn: {err}");
+                                                    }
                                                 });
                                             }
                                             last_user_text.clear();
@@ -1106,12 +1167,34 @@ async fn start_live_voice(app: AppHandle, state: State<'_, AppState>) -> Result<
                                         }
                                         _ => {}
                                     }
-                                    let _ = app_events.emit("maya://live-event", event);
+                                    if let Err(emit_err) = app_events.emit("maya://live-event", event) {
+                                        eprintln!("[maya:live] failed to emit live event: {emit_err}");
+                                    }
                                 }
                             }
                         }
-                        _ => {
-                            let _ = app_events.emit("maya://live-event", LiveServerEvent::GoAway { time_left: None });
+                        Some(Err(err)) => {
+                            eprintln!("[maya:live] WS read error: {err}");
+                            if let Err(emit_err) = app_events.emit(
+                                "maya://live-event",
+                                LiveServerEvent::GoAway {
+                                    time_left: Some(format!("ws error: {err}")),
+                                },
+                            ) {
+                                eprintln!("[maya:live] failed to emit go_away on error: {emit_err}");
+                            }
+                            break;
+                        }
+                        None => {
+                            eprintln!("[maya:live] WS stream ended unexpectedly");
+                            if let Err(emit_err) = app_events.emit(
+                                "maya://live-event",
+                                LiveServerEvent::GoAway {
+                                    time_left: Some("stream ended".to_string()),
+                                },
+                            ) {
+                                eprintln!("[maya:live] failed to emit go_away on EOF: {emit_err}");
+                            }
                             break;
                         }
                     }
@@ -1184,6 +1267,12 @@ fn stop_live_voice(state: State<'_, AppState>) -> Result<(), String> {
     }
     if let Ok(mut den) = state.denoiser.lock() {
         den.reset();
+    }
+    if let Ok(mut ws) = state.was_speaking.lock() {
+        *ws = false;
+    }
+    if let Ok(mut rt) = state.runtime.lock() {
+        rt.set_state(MayaState::Idle);
     }
     Ok(())
 }
@@ -1280,6 +1369,12 @@ pub fn run() {
         approved_folders.clone(),
     );
     let runtime = RuntimeSnapshot::from_config(&config);
+    let api_key_env = config.gemini.api_key_env.clone();
+    let live_model = std::env::var("MAYA_GEMINI_LIVE_MODEL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or(config.gemini.live_model);
     let gemini = GeminiClient::from_env(config.gemini.text_model, config.gemini.api_key_env);
     let hindsight_url = std::env::var("HINDSIGHT_API_URL")
         .ok()
@@ -1312,13 +1407,14 @@ pub fn run() {
             research_interval_minutes: config.research.interval_minutes,
             startup_dialogues: config.app.startup_dialogues,
             security,
-            cua_armed: Mutex::new(config.security.cua_enabled_by_default),
+            cua_armed: Arc::new(Mutex::new(config.security.cua_enabled_by_default)),
             gemini,
             research: ResearchEngine::default(),
             memory,
             graphify,
-            cua: GuardedCuaExecutor::new(NativeCuaDriver::new()),
-            live_model: config.gemini.live_model,
+            cua: Arc::new(GuardedCuaExecutor::new(NativeCuaDriver::new())),
+            api_key_env,
+            live_model,
             preserve_technical_terms: config.language.preserve_technical_terms,
         })
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())

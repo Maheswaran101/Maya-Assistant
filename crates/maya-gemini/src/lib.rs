@@ -7,9 +7,18 @@ pub use types::{
 
 use serde_json::{json, Value};
 use std::env;
+use std::time::Duration;
 use thiserror::Error;
 
 const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
+const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn build_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(DEFAULT_HTTP_TIMEOUT)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
 
 #[derive(Debug, Error)]
 pub enum GeminiError {
@@ -46,7 +55,7 @@ impl GeminiClient {
             .filter(|v| !v.is_empty() && v != "your_gemini_api_key_here");
 
         Self {
-            http: reqwest::Client::new(),
+            http: build_http_client(),
             base_url: DEFAULT_BASE_URL.to_string(),
             model: model_name,
             api_key_env: env_name,
@@ -56,7 +65,7 @@ impl GeminiClient {
 
     pub fn with_api_key(model: impl Into<String>, api_key: impl Into<String>) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: build_http_client(),
             base_url: DEFAULT_BASE_URL.to_string(),
             model: model.into(),
             api_key_env: "GEMINI_API_KEY".to_string(),
@@ -100,7 +109,7 @@ impl GeminiClient {
 
         if let Some(system) = options.system_instruction.as_deref() {
             if !system.trim().is_empty() {
-                body["system_instruction"] = json!({
+                body["systemInstruction"] = json!({
                     "parts": [{ "text": system }]
                 });
             }
@@ -108,11 +117,11 @@ impl GeminiClient {
 
         let mut tools = Vec::new();
         if options.use_search_grounding {
-            tools.push(json!({ "google_search": {} }));
+            tools.push(json!({ "googleSearch": {} }));
         }
         if !options.function_declarations.is_empty() {
             tools.push(json!({
-                "function_declarations": options.function_declarations
+                "functionDeclarations": options.function_declarations
             }));
         }
         if !tools.is_empty() {
@@ -131,7 +140,21 @@ impl GeminiClient {
             .get("candidates")
             .and_then(|c| c.as_array())
             .and_then(|arr| arr.first())
-            .ok_or_else(|| GeminiError::Parse("missing candidates[0]".to_string()))?;
+            .ok_or_else(|| {
+                if let Some(reason) = raw
+                    .get("promptFeedback")
+                    .and_then(|pf| pf.get("blockReason"))
+                    .and_then(|r| r.as_str())
+                {
+                    GeminiError::Parse(format!(
+                        "missing candidates[0] (promptFeedback.blockReason: {reason})"
+                    ))
+                } else if let Some(finish) = raw.get("finishReason").and_then(|r| r.as_str()) {
+                    GeminiError::Parse(format!("missing candidates[0] (finishReason: {finish})"))
+                } else {
+                    GeminiError::Parse("missing candidates[0]".to_string())
+                }
+            })?;
 
         let mut text_parts = Vec::new();
         let mut function_calls = Vec::new();
@@ -248,13 +271,13 @@ mod tests {
         let body = GeminiClient::build_request_body(&messages, &options);
         assert_eq!(body["contents"][0]["role"], "user");
         assert_eq!(
-            body["system_instruction"]["parts"][0]["text"],
+            body["systemInstruction"]["parts"][0]["text"],
             "Respond in Tanglish."
         );
         assert!(body["tools"].as_array().unwrap().len() == 2);
-        assert!(body["tools"][0].get("google_search").is_some());
+        assert!(body["tools"][0].get("googleSearch").is_some());
         assert_eq!(
-            body["tools"][1]["function_declarations"][0]["name"],
+            body["tools"][1]["functionDeclarations"][0]["name"],
             "search_arxiv"
         );
         assert!(body["generationConfig"]["temperature"].as_f64().is_some());
@@ -314,5 +337,19 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, GeminiError::MissingApiKey { .. }));
+    }
+
+    #[test]
+    fn parse_response_surfaces_prompt_feedback_block_reason() {
+        let raw = json!({
+            "promptFeedback": {
+                "blockReason": "SAFETY"
+            }
+        });
+        let err = GeminiClient::parse_response_json(&raw).unwrap_err();
+        assert!(
+            err.to_string().contains("SAFETY"),
+            "unexpected error: {err}"
+        );
     }
 }

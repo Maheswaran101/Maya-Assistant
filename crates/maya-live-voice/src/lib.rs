@@ -24,8 +24,10 @@ pub enum LiveVoiceError {
     Json(#[from] serde_json::Error),
     #[error("timed out waiting for Gemini Live setupComplete")]
     SetupTimeout,
-    #[error("Gemini Live session closed before setup completed")]
-    ClosedEarly,
+    #[error("Gemini Live session closed before setup completed (code: {code:?}, reason: {reason})")]
+    ClosedEarly { code: Option<u16>, reason: String },
+    #[error("Gemini Live setup error: {0}")]
+    SetupError(String),
     #[error("Emergency stop is active")]
     EmergencyStopped,
 }
@@ -78,6 +80,16 @@ pub enum LiveServerEvent {
     TurnComplete,
     GoAway { time_left: Option<String> },
     Unknown,
+}
+
+fn truncate_snippet(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let snippet: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{snippet}...")
+    } else {
+        snippet
+    }
 }
 
 /// Filters tiny leading all-zero PCM chunks (`<= 4` decoded bytes) per Gemini Live guidance.
@@ -163,7 +175,7 @@ impl LiveSessionController {
             .unwrap_or_default();
 
         let sys_text = format!(
-            "Maya: voice agent for Mahes (Win11). Match EN/Tamil/Tanglish. Tools: open_app, focus_window, click_element (prefer over click), click, type_text, press_key, get_screen_info, inspect_ui_tree, run_shell; call get_desktop_context FIRST for screen/task questions (never guess). When a multi-step task finishes, say: \"I've finished everything. Please check it.\" Reply briefly. {}{memory_block}",
+            "Maya: precise voice assistant for Mahes (Win11). Match EN/Tamil/Tanglish. STRICT OBEDIENCE: Do ONLY what Mahes explicitly asks — never perform extra clicks, typing, app launches, or unrequested actions. If a target field/app is ambiguous, ask one short clarifying question instead of guessing. ACCURACY: Before clicking or typing on an unfamiliar screen, call inspect_ui_tree (prefer click_element over raw click coords), confirm focus, and execute cleanly. WORK ANALYSIS & DEEP RESEARCH: For 'what am I working on' / 'I am stuck here' / 'how do I do this' questions, ALWAYS call get_desktop_context FIRST to read the active window title, recent tabs, and live visible UI text; then call deep_research (and googleSearch when helpful) to give accurate, step-by-step guidance. Tools: get_desktop_context, deep_research, open_app, focus_window, inspect_ui_tree, click_element, click, type_text, press_key, get_screen_info, run_shell. When a multi-step task finishes, say: \"I've finished everything. Please check it.\" Reply briefly. {}{memory_block}",
             system_instruction(self.config.target_language, self.config.preserve_technical_terms)
         );
 
@@ -216,10 +228,21 @@ impl LiveSessionController {
                             },
                             {
                                 "name": "get_desktop_context",
-                                "description": "Active window & recent tabs",
+                                "description": "Active window title, recent windows, and live visible UI text snapshot of current work",
                                 "parameters": {
                                     "type": "OBJECT",
                                     "properties": {}
+                                }
+                            },
+                            {
+                                "name": "deep_research",
+                                "description": "Run deep research (arXiv + GitHub + web grounding) on Mahes's current problem or topic",
+                                "parameters": {
+                                    "type": "OBJECT",
+                                    "properties": {
+                                        "topic": { "type": "STRING" }
+                                    },
+                                    "required": ["topic"]
                                 }
                             },
                             {
@@ -305,13 +328,19 @@ impl LiveSessionController {
     }
 
     /// Builds a `toolResponse` frame returning a function call execution result to Gemini Live.
+    /// Wraps non-object JSON values in `{"result": value}` so Gemini Live never rejects them.
     pub fn build_tool_response_payload(id: &str, name: &str, result: Value) -> Value {
+        let response = if result.is_object() {
+            result
+        } else {
+            json!({ "result": result })
+        };
         json!({
             "toolResponse": {
                 "functionResponses": [{
                     "id": id,
                     "name": name,
-                    "response": result
+                    "response": response
                 }]
             }
         })
@@ -378,7 +407,11 @@ impl LiveSessionController {
                         .unwrap_or_default()
                         .to_string();
                     let args = call.get("args").cloned().unwrap_or(Value::Null);
-                    if !name.is_empty() {
+                    if name.is_empty() {
+                        eprintln!(
+                            "[maya-live-voice] warning: ignoring ToolCall with empty name (id={id:?})"
+                        );
+                    } else {
                         events.push(LiveServerEvent::ToolCall { name, id, args });
                     }
                 }
@@ -455,6 +488,10 @@ impl LiveSessionController {
         }
 
         if events.is_empty() {
+            eprintln!(
+                "[maya-live-voice] warning: unrecognized server event: {}",
+                truncate_snippet(&raw.to_string(), 200)
+            );
             events.push(LiveServerEvent::Unknown);
         }
         events
@@ -495,16 +532,42 @@ pub async fn connect_live_session(
             let text = match msg {
                 Message::Text(t) => t.to_string(),
                 Message::Binary(b) => String::from_utf8_lossy(&b).to_string(),
-                Message::Close(_) => return Err(LiveVoiceError::ClosedEarly),
+                Message::Close(frame) => {
+                    let (code, reason) = match frame {
+                        Some(f) => (Some(u16::from(f.code)), f.reason.to_string()),
+                        None => (None, "no close frame".to_string()),
+                    };
+                    return Err(LiveVoiceError::ClosedEarly { code, reason });
+                }
                 _ => continue,
             };
             if let Ok(val) = serde_json::from_str::<Value>(&text) {
                 if val.get("setupComplete").is_some() {
                     return Ok(());
                 }
+                if let Some(err) = val.get("error") {
+                    let msg = err
+                        .get("message")
+                        .and_then(|m| m.as_str())
+                        .map(String::from)
+                        .unwrap_or_else(|| err.to_string());
+                    return Err(LiveVoiceError::SetupError(msg));
+                }
+                eprintln!(
+                    "[maya-live-voice] warning: unexpected frame during handshake: {}",
+                    truncate_snippet(&text, 200)
+                );
+            } else {
+                eprintln!(
+                    "[maya-live-voice] warning: non-JSON frame during handshake: {}",
+                    truncate_snippet(&text, 200)
+                );
             }
         }
-        Err(LiveVoiceError::ClosedEarly)
+        Err(LiveVoiceError::ClosedEarly {
+            code: None,
+            reason: "stream ended unexpectedly".to_string(),
+        })
     })
     .await;
 
@@ -599,5 +662,49 @@ mod tests {
                 time_left: Some("45s".to_string())
             }
         );
+    }
+
+    #[test]
+    fn tool_response_wraps_non_object_values() {
+        let wrapped = LiveSessionController::build_tool_response_payload(
+            "call-1",
+            "open_app",
+            json!("opened"),
+        );
+        assert_eq!(
+            wrapped["toolResponse"]["functionResponses"][0]["response"],
+            json!({ "result": "opened" })
+        );
+
+        let obj = LiveSessionController::build_tool_response_payload(
+            "call-2",
+            "get_screen_info",
+            json!({ "width": 1920, "height": 1080 }),
+        );
+        assert_eq!(
+            obj["toolResponse"]["functionResponses"][0]["response"],
+            json!({ "width": 1920, "height": 1080 })
+        );
+    }
+
+    #[test]
+    fn empty_name_tool_call_is_ignored_and_errors_preserve_detail() {
+        let events = LiveSessionController::parse_server_messages(&json!({
+            "toolCall": {
+                "functionCalls": [{ "id": "empty-1", "name": "", "args": {} }]
+            }
+        }));
+        assert_eq!(events, vec![LiveServerEvent::Unknown]);
+
+        let err = LiveVoiceError::ClosedEarly {
+            code: Some(1008),
+            reason: "policy violation".to_string(),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("1008"));
+        assert!(msg.contains("policy violation"));
+
+        let setup_err = LiveVoiceError::SetupError("bad model".to_string());
+        assert!(setup_err.to_string().contains("bad model"));
     }
 }

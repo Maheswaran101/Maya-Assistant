@@ -59,20 +59,21 @@ impl RnnoisePipeline {
     }
 
     /// Computes an adaptive VAD threshold (`μ + k·σ`) from observed ambient non-speech frames,
-    /// clamped to `[0.22, 0.72]`. Falls back to `0.30` before calibration stabilizes.
+    /// clamped to `[0.15, 0.65]`. Falls back to `0.22` before calibration stabilizes so quiet or
+    /// distant speech is not silently dropped.
     pub fn adaptive_threshold(&self, k_sigma: f32) -> f32 {
         if self.noise_count < 10 {
-            return 0.30;
+            return 0.22;
         }
         let variance = (self.noise_m2 / (self.noise_count - 1) as f32).max(0.0);
         let sigma = variance.sqrt();
-        (self.noise_mean + k_sigma * sigma).clamp(0.22, 0.72)
+        (self.noise_mean + k_sigma * sigma).clamp(0.15, 0.65)
     }
 
     /// Updates the running ambient noise-floor estimate (Welford's online algorithm)
-    /// and gates speech using the adaptive threshold (`μ + 2.5·σ`) with 12-frame hangover.
+    /// and gates speech using the adaptive threshold (`μ + 2.0·σ`) with 12-frame hangover.
     pub fn should_forward_speech_adaptive(&mut self, vad_probability: f32) -> bool {
-        let threshold = self.adaptive_threshold(2.5);
+        let threshold = self.adaptive_threshold(2.0);
         let is_speech = vad_probability >= threshold;
 
         // Only update the noise floor on non-speech frames (capped to keep stats responsive).
@@ -193,15 +194,16 @@ mod tests {
     #[test]
     fn adaptive_threshold_calibrates_from_ambient_noise() {
         let mut pipe = RnnoisePipeline::new();
-        assert!((pipe.adaptive_threshold(2.5) - 0.30).abs() < 1e-4);
+        assert!((pipe.adaptive_threshold(2.0) - 0.22).abs() < 1e-4);
 
         for i in 0..20 {
             let ambient = if i % 2 == 0 { 0.14 } else { 0.18 };
             assert!(!pipe.should_forward_speech_adaptive(ambient));
         }
 
-        let thr = pipe.adaptive_threshold(2.5);
-        assert!((0.22..=0.30).contains(&thr), "unexpected thr={thr}");
+        let thr = pipe.adaptive_threshold(2.0);
+        assert!((0.15..=0.25).contains(&thr), "unexpected thr={thr}");
+        assert!(pipe.should_forward_speech_adaptive(0.26));
         assert!(pipe.should_forward_speech_adaptive(0.85));
     }
 }
