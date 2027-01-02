@@ -195,7 +195,7 @@ async function handleToggleMaya() {
     paused = false;
     render("Click: Voice ON · Drag: move");
     try {
-      applySnapshot(await invokeBackend<RuntimeSnapshot>("resume_maya"));
+      applySnapshot(await invokeBackend<RuntimeSnapshot>("pause_maya"));
     } catch {
       // Ignore shutdown race
     }
@@ -206,7 +206,7 @@ async function handleToggleMaya() {
   render("Maya starting...");
   try {
     // Always keep CUA armed and Auto language mode ON.
-    await invokeBackend("set_cua_armed", { armed: true }).catch(() => {});
+    await invokeBackend("toggle_cua_enabled", { enabled: true }).catch(() => {});
     const snap = await invokeBackend<RuntimeSnapshot>("activate_maya_background");
     if (snap) {
       applySnapshot(snap);
@@ -230,7 +230,9 @@ async function handleEmergencyStop() {
   paused = true;
   render("Emergency stop active — click to restart");
   try {
-    applySnapshot(await invokeBackend<RuntimeSnapshot>("emergency_stop_maya"));
+    applySnapshot(
+      await invokeBackend<RuntimeSnapshot>("trigger_emergency_stop"),
+    );
   } catch {
     // Ignore
   }
@@ -280,7 +282,7 @@ async function initDesktopIntegration() {
   if (!isTauri) return;
   try {
     await invokeBackend("set_compact_mode", { compact: true });
-    await invokeBackend("set_cua_armed", { armed: true });
+    await invokeBackend("toggle_cua_enabled", { enabled: true });
     const { register } = await import("@tauri-apps/plugin-global-shortcut");
     const { getCurrentWindow } = await import("@tauri-apps/api/window");
     const win = getCurrentWindow();
