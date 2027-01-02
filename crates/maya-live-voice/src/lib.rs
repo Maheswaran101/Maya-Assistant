@@ -163,7 +163,16 @@ impl LiveSessionController {
             .unwrap_or_default();
 
         let sys_text = format!(
-            "You are Maya, Mahes's real-time personal AI research and work companion. Speak concisely and naturally. Understand English, Tamil (தமிழ்), and Tanglish seamlessly and match Mahes's language. {}{memory_block}",
+            "You are Maya, Mahes's real-time voice-only AI companion on Windows 11. \
+            Always keep responses short, natural, and spoken-friendly. \
+            Automatically detect whether Mahes is speaking English, Tamil (தமிழ்), or Tanglish and reply in the exact same language without asking him to switch. \
+            You have live Google Search, desktop awareness, and computer control tools enabled: \
+            call `open_app` immediately when asked to open an app or website; \
+            call `focus_window` when asked to switch to an open window; \
+            call `get_desktop_context` FIRST (never guess from earlier turns) whenever Mahes asks what he is doing, what app/tab is open, or needs help with his current task; \
+            call `inspect_ui_tree` when he asks about buttons/controls on screen; \
+            call `run_shell` only for safe requested commands. \
+            {}{memory_block}",
             system_instruction(self.config.target_language, self.config.preserve_technical_terms)
         );
 
@@ -182,9 +191,78 @@ impl LiveSessionController {
                 },
                 "inputAudioTranscription": {},
                 "outputAudioTranscription": {},
+                "tools": [
+                    { "googleSearch": {} },
+                    {
+                        "functionDeclarations": [
+                            {
+                                "name": "open_app",
+                                "description": "Open a Windows desktop app or website (e.g. chrome, brave, edge, vs code, notepad, calculator, explorer, settings, terminal, youtube, gmail, github, whatsapp, spotify).",
+                                "parameters": {
+                                    "type": "OBJECT",
+                                    "properties": {
+                                        "name": { "type": "STRING", "description": "App name or URL to open" }
+                                    },
+                                    "required": ["name"]
+                                }
+                            },
+                            {
+                                "name": "focus_window",
+                                "description": "Bring an already open Windows window matching title_contains to the front.",
+                                "parameters": {
+                                    "type": "OBJECT",
+                                    "properties": {
+                                        "title_contains": { "type": "STRING", "description": "Substring of the window title" }
+                                    },
+                                    "required": ["title_contains"]
+                                }
+                            },
+                            {
+                                "name": "get_desktop_context",
+                                "description": "Read the currently active Windows window/tab title and recently visited windows so Maya knows what Mahes is working on right now.",
+                                "parameters": {
+                                    "type": "OBJECT",
+                                    "properties": {}
+                                }
+                            },
+                            {
+                                "name": "inspect_ui_tree",
+                                "description": "Inspect visible UI controls (buttons, tabs, inputs, labels) in the currently focused Windows app.",
+                                "parameters": {
+                                    "type": "OBJECT",
+                                    "properties": {}
+                                }
+                            },
+                            {
+                                "name": "run_shell",
+                                "description": "Run a safe, non-destructive Windows shell command when explicitly requested by Mahes.",
+                                "parameters": {
+                                    "type": "OBJECT",
+                                    "properties": {
+                                        "command": { "type": "STRING", "description": "Safe Windows command" }
+                                    },
+                                    "required": ["command"]
+                                }
+                            }
+                        ]
+                    }
+                ],
                 "systemInstruction": {
                     "parts": [{ "text": sys_text }]
                 }
+            }
+        })
+    }
+
+    /// Builds a `toolResponse` frame returning a function call execution result to Gemini Live.
+    pub fn build_tool_response_payload(id: &str, name: &str, result: Value) -> Value {
+        json!({
+            "toolResponse": {
+                "functionResponses": [{
+                    "id": id,
+                    "name": name,
+                    "response": result
+                }]
             }
         })
     }

@@ -41,6 +41,7 @@ const PENDING_DATA_FILE: &str = "data/pending_memories.json";
 
 pub struct LiveBridge {
     audio_tx: mpsc::Sender<String>,
+    end_tx: mpsc::Sender<()>,
     stop_tx: watch::Sender<bool>,
 }
 
@@ -50,9 +51,12 @@ pub struct AppState {
     pub graph: Arc<Mutex<ResearchGraph>>,
     pub observer: Arc<Mutex<WorkObserver>>,
     pub pending_queue: Arc<Mutex<OfflineMemoryQueue>>,
+    pub active_window: Arc<Mutex<String>>,
+    pub recent_windows: Arc<Mutex<Vec<String>>>,
     pub scheduler: Mutex<SchedulerHandle>,
     pub live_bridge: Mutex<Option<LiveBridge>>,
     pub denoiser: Mutex<RnnoisePipeline>,
+    pub was_speaking: Mutex<bool>,
     pub approved_folders: Vec<PathBuf>,
     pub research_topics: Vec<String>,
     pub research_interval_minutes: u64,
@@ -345,6 +349,8 @@ fn activate_maya_background(state: State<'_, AppState>) -> Result<RuntimeSnapsho
 
     let obs_arc = Arc::clone(&state.observer);
     let queue_arc = Arc::clone(&state.pending_queue);
+    let active_win_arc = Arc::clone(&state.active_window);
+    let recent_wins_arc = Arc::clone(&state.recent_windows);
     let policy = state.security.clone();
     let approved_folders = state.approved_folders.clone();
     let graph_arc = Arc::clone(&state.graph);
@@ -357,7 +363,7 @@ fn activate_maya_background(state: State<'_, AppState>) -> Result<RuntimeSnapsho
         let mut git_tracker = GitChangeTracker::new();
         let mut last_window_title = String::new();
         let mut git_tick = tokio::time::interval(Duration::from_secs(30));
-        let mut window_tick = tokio::time::interval(Duration::from_secs(20));
+        let mut window_tick = tokio::time::interval(Duration::from_secs(5));
         let mut sync_tick = tokio::time::interval(Duration::from_secs(45));
         let mut research_tick = tokio::time::interval(Duration::from_secs(interval_mins * 60));
         let mut topic_idx = 0usize;
@@ -388,8 +394,16 @@ fn activate_maya_background(state: State<'_, AppState>) -> Result<RuntimeSnapsho
                 }
                 _ = window_tick.tick() => {
                     if let Ok(Some(title)) = tokio::task::spawn_blocking(read_active_window_title).await {
+                        if let Ok(mut cur) = active_win_arc.lock() {
+                            *cur = title.clone();
+                        }
                         if title != last_window_title {
                             last_window_title = title.clone();
+                            if let Ok(mut rec) = recent_wins_arc.lock() {
+                                rec.retain(|t| t != &title);
+                                rec.insert(0, title.clone());
+                                rec.truncate(10);
+                            }
                             queue_local_memory(
                                 &queue_arc,
                                 "projects",
@@ -812,16 +826,26 @@ async fn start_live_voice(app: AppHandle, state: State<'_, AppState>) -> Result<
     };
 
     let memory_context = state.memory.recall_context_block("Maya Mahes voice", 2).await;
+    let active_win = state
+        .active_window
+        .lock()
+        .ok()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let combined_context = match (memory_context.is_empty(), active_win.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(memory_context),
+        (true, false) => Some(format!("Currently active Windows window: {active_win}\n")),
+        (false, false) => Some(format!(
+            "{memory_context}Currently active Windows window: {active_win}\n"
+        )),
+    };
     let config = LiveSessionConfig {
         model: state.live_model.clone(),
         voice_name: "Fola".to_string(),
         target_language,
         preserve_technical_terms: state.preserve_technical_terms,
-        memory_context: if memory_context.is_empty() {
-            None
-        } else {
-            Some(memory_context)
-        },
+        memory_context: combined_context,
     };
 
     let (mut sink, mut stream) = connect_live_session(
@@ -855,13 +879,21 @@ async fn start_live_voice(app: AppHandle, state: State<'_, AppState>) -> Result<
     let _ = sink.send(Message::Text(greet_json.into())).await;
 
     let (audio_tx, mut audio_rx) = mpsc::channel::<String>(64);
+    let (end_tx, mut end_rx) = mpsc::channel::<()>(8);
     let (stop_tx, mut stop_rx) = watch::channel(false);
 
     if let Ok(mut guard) = state.live_bridge.lock() {
-        *guard = Some(LiveBridge { audio_tx, stop_tx });
+        *guard = Some(LiveBridge {
+            audio_tx,
+            end_tx,
+            stop_tx,
+        });
     }
     if let Ok(mut den) = state.denoiser.lock() {
         den.reset();
+    }
+    if let Ok(mut ws) = state.was_speaking.lock() {
+        *ws = false;
     }
     if let Ok(mut rt) = state.runtime.lock() {
         rt.set_state(MayaState::Listening);
@@ -869,6 +901,9 @@ async fn start_live_voice(app: AppHandle, state: State<'_, AppState>) -> Result<
 
     let mem = state.memory.clone();
     let app_events = app.clone();
+    let active_win_arc = Arc::clone(&state.active_window);
+    let recent_wins_arc = Arc::clone(&state.recent_windows);
+    let policy_live = state.security.clone();
     tauri::async_runtime::spawn(async move {
         let mut last_user_text = String::new();
         let mut last_model_text = String::new();
@@ -880,6 +915,13 @@ async fn start_live_voice(app: AppHandle, state: State<'_, AppState>) -> Result<
                         let end_json = LiveSessionController::build_audio_stream_end_payload().to_string();
                         let _ = sink.send(Message::Text(end_json.into())).await;
                         let _ = sink.close().await;
+                        break;
+                    }
+                }
+                Some(()) = end_rx.recv() => {
+                    let end_json = LiveSessionController::build_audio_stream_end_payload().to_string();
+                    if sink.send(Message::Text(end_json.into())).await.is_err() {
+                        let _ = app_events.emit("maya://live-event", LiveServerEvent::GoAway { time_left: None });
                         break;
                     }
                 }
@@ -907,6 +949,85 @@ async fn start_live_voice(app: AppHandle, state: State<'_, AppState>) -> Result<
                                         }
                                         LiveServerEvent::OutputTranscript { text } => {
                                             last_model_text.push_str(text);
+                                        }
+                                        LiveServerEvent::ToolCall { name, id, args } => {
+                                            let tool_result = if policy_live.emergency_stop().is_triggered() {
+                                                json!({ "ok": false, "error": "Emergency stop is active." })
+                                            } else {
+                                                match name.as_str() {
+                                                    "open_app" => {
+                                                        let app_name = args.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                                        let res = tokio::task::spawn_blocking(move || {
+                                                            let driver = NativeCuaDriver::new();
+                                                            maya_cua::CuaDriver::execute(&driver, &CuaAction::OpenApp { name: app_name })
+                                                        }).await;
+                                                        match res {
+                                                            Ok(Ok(r)) => json!({ "ok": r.success, "message": r.message }),
+                                                            Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+                                                            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                                                        }
+                                                    }
+                                                    "focus_window" => {
+                                                        let title = args.get("title_contains").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                                        let res = tokio::task::spawn_blocking(move || {
+                                                            let driver = NativeCuaDriver::new();
+                                                            maya_cua::CuaDriver::execute(&driver, &CuaAction::FocusWindow { title_contains: title })
+                                                        }).await;
+                                                        match res {
+                                                            Ok(Ok(r)) => json!({ "ok": r.success, "message": r.message }),
+                                                            Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+                                                            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                                                        }
+                                                    }
+                                                    "inspect_ui_tree" => {
+                                                        let res = tokio::task::spawn_blocking(|| {
+                                                            let driver = NativeCuaDriver::new();
+                                                            maya_cua::CuaDriver::execute(&driver, &CuaAction::InspectUiTree)
+                                                        }).await;
+                                                        match res {
+                                                            Ok(Ok(r)) => json!({ "ok": r.success, "controls": r.message }),
+                                                            Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+                                                            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                                                        }
+                                                    }
+                                                    "get_desktop_context" => {
+                                                        let mut cur = active_win_arc.lock().map(|g| g.clone()).unwrap_or_default();
+                                                        if cur.is_empty() {
+                                                            if let Ok(Some(live_title)) = tokio::task::spawn_blocking(read_active_window_title).await {
+                                                                cur = live_title.clone();
+                                                                if let Ok(mut g) = active_win_arc.lock() {
+                                                                    *g = live_title;
+                                                                }
+                                                            }
+                                                        }
+                                                        let recent = recent_wins_arc.lock().map(|g| g.clone()).unwrap_or_default();
+                                                        json!({
+                                                            "ok": true,
+                                                            "active_window": if cur.is_empty() { "unknown" } else { &cur },
+                                                            "recent_windows": recent
+                                                        })
+                                                    }
+                                                    "run_shell" => {
+                                                        let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                                        if let Some(reason) = detect_dangerous_command(&command) {
+                                                            json!({ "ok": false, "error": format!("Blocked unsafe command: {reason}") })
+                                                        } else {
+                                                            let res = tokio::task::spawn_blocking(move || {
+                                                                let driver = NativeCuaDriver::new();
+                                                                maya_cua::CuaDriver::execute(&driver, &CuaAction::RunShell { command })
+                                                            }).await;
+                                                            match res {
+                                                                Ok(Ok(r)) => json!({ "ok": r.success, "output": r.message }),
+                                                                Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+                                                                Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                                                            }
+                                                        }
+                                                    }
+                                                    other => json!({ "ok": false, "error": format!("Unknown tool: {other}") }),
+                                                }
+                                            };
+                                            let resp_json = LiveSessionController::build_tool_response_payload(id, name, tool_result).to_string();
+                                            let _ = sink.send(Message::Text(resp_json.into())).await;
                                         }
                                         LiveServerEvent::TurnComplete => {
                                             if should_retain_conversation(&last_user_text, &last_model_text) {
@@ -972,15 +1093,28 @@ async fn send_live_audio(state: State<'_, AppState>, pcm16_base64: String) -> Re
         return Ok(0.0);
     };
 
-    if forward {
-        let tx = state
-            .live_bridge
+    let ended_speech = {
+        let mut ws = state
+            .was_speaking
             .lock()
-            .map_err(|_| "failed to lock live bridge".to_string())?
-            .as_ref()
-            .map(|b| b.audio_tx.clone());
-        if let Some(sender) = tx {
-            let _ = sender.try_send(clean.pcm16_base64);
+            .map_err(|_| "failed to lock speaking flag".to_string())?;
+        let was = *ws;
+        *ws = forward;
+        was && !forward
+    };
+
+    let bridge_tx = state
+        .live_bridge
+        .lock()
+        .map_err(|_| "failed to lock live bridge".to_string())?
+        .as_ref()
+        .map(|b| (b.audio_tx.clone(), b.end_tx.clone()));
+
+    if let Some((audio_tx, end_tx)) = bridge_tx {
+        if forward {
+            let _ = audio_tx.try_send(clean.pcm16_base64);
+        } else if ended_speech {
+            let _ = end_tx.try_send(());
         }
     }
     Ok(clean.vad_probability)
@@ -1112,9 +1246,12 @@ pub fn run() {
             graph,
             observer,
             pending_queue,
+            active_window: Arc::new(Mutex::new(String::new())),
+            recent_windows: Arc::new(Mutex::new(Vec::new())),
             scheduler: Mutex::new(SchedulerHandle::new()),
             live_bridge: Mutex::new(None),
             denoiser: Mutex::new(RnnoisePipeline::new()),
+            was_speaking: Mutex::new(false),
             approved_folders,
             research_topics: config.research.topics,
             research_interval_minutes: config.research.interval_minutes,
