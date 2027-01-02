@@ -163,7 +163,7 @@ impl LiveSessionController {
             .unwrap_or_default();
 
         let sys_text = format!(
-            "Maya: concise voice assistant for Mahes (Win11). Match EN/Tamil/Tanglish automatically. Tools: open_app, focus_window, run_shell; call get_desktop_context FIRST for screen/task questions (never guess); inspect_ui_tree for UI controls. Reply in 1 short sentence. {}{memory_block}",
+            "Maya: voice agent for Mahes (Win11). Match EN/Tamil/Tanglish. Tools: open_app, focus_window, click, type_text, press_key, get_screen_info, inspect_ui_tree, run_shell; call get_desktop_context FIRST for screen/task questions (never guess). Execute multi-step tasks autonomously; when done, say: \"I've finished everything. Please check it.\" Reply briefly. {}{memory_block}",
             system_instruction(self.config.target_language, self.config.preserve_technical_terms)
         );
 
@@ -220,11 +220,53 @@ impl LiveSessionController {
                                 }
                             },
                             {
+                                "name": "get_screen_info",
+                                "description": "Screen size & cursor x,y",
+                                "parameters": {
+                                    "type": "OBJECT",
+                                    "properties": {}
+                                }
+                            },
+                            {
                                 "name": "inspect_ui_tree",
                                 "description": "Active window UI controls",
                                 "parameters": {
                                     "type": "OBJECT",
                                     "properties": {}
+                                }
+                            },
+                            {
+                                "name": "click",
+                                "description": "Move cursor and click x,y",
+                                "parameters": {
+                                    "type": "OBJECT",
+                                    "properties": {
+                                        "x": { "type": "INTEGER" },
+                                        "y": { "type": "INTEGER" }
+                                    },
+                                    "required": ["x", "y"]
+                                }
+                            },
+                            {
+                                "name": "type_text",
+                                "description": "Type plain text into focused field",
+                                "parameters": {
+                                    "type": "OBJECT",
+                                    "properties": {
+                                        "text": { "type": "STRING" }
+                                    },
+                                    "required": ["text"]
+                                }
+                            },
+                            {
+                                "name": "press_key",
+                                "description": "SendKeys combo e.g. {ENTER}, ^c, ^v, %{TAB}",
+                                "parameters": {
+                                    "type": "OBJECT",
+                                    "properties": {
+                                        "key": { "type": "STRING" }
+                                    },
+                                    "required": ["key"]
                                 }
                             },
                             {

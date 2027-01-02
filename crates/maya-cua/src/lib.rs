@@ -13,6 +13,7 @@ pub enum CuaAction {
     OpenApp { name: String },
     FocusWindow { title_contains: String },
     InspectUiTree,
+    GetScreenInfo,
     Click { x: i32, y: i32 },
     TypeText { text: String },
     PressKey { key: String },
@@ -22,7 +23,7 @@ pub enum CuaAction {
 impl CuaAction {
     pub fn risk(&self) -> ActionRisk {
         match self {
-            CuaAction::InspectUiTree => ActionRisk::ReadOnly,
+            CuaAction::InspectUiTree | CuaAction::GetScreenInfo => ActionRisk::ReadOnly,
             CuaAction::OpenApp { .. } | CuaAction::FocusWindow { .. } => ActionRisk::Low,
             CuaAction::Click { .. } | CuaAction::PressKey { .. } => ActionRisk::Low,
             CuaAction::TypeText { .. } => ActionRisk::Consequential,
@@ -41,6 +42,7 @@ impl CuaAction {
             CuaAction::OpenApp { .. } => "open_app",
             CuaAction::FocusWindow { .. } => "focus_window",
             CuaAction::InspectUiTree => "inspect_ui_tree",
+            CuaAction::GetScreenInfo => "get_screen_info",
             CuaAction::Click { .. } => "click",
             CuaAction::TypeText { .. } => "type_text",
             CuaAction::PressKey { .. } => "press_key",

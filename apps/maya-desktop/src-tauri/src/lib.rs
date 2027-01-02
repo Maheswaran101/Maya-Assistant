@@ -1007,6 +1007,54 @@ async fn start_live_voice(app: AppHandle, state: State<'_, AppState>) -> Result<
                                                             "recent_windows": recent
                                                         })
                                                     }
+                                                    "get_screen_info" => {
+                                                        let res = tokio::task::spawn_blocking(|| {
+                                                            let driver = NativeCuaDriver::new();
+                                                            maya_cua::CuaDriver::execute(&driver, &CuaAction::GetScreenInfo)
+                                                        }).await;
+                                                        match res {
+                                                            Ok(Ok(r)) => json!({ "ok": r.success, "screen": r.message }),
+                                                            Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+                                                            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                                                        }
+                                                    }
+                                                    "click" => {
+                                                        let x = args.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                                                        let y = args.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                                                        let res = tokio::task::spawn_blocking(move || {
+                                                            let driver = NativeCuaDriver::new();
+                                                            maya_cua::CuaDriver::execute(&driver, &CuaAction::Click { x, y })
+                                                        }).await;
+                                                        match res {
+                                                            Ok(Ok(r)) => json!({ "ok": r.success, "message": r.message }),
+                                                            Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+                                                            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                                                        }
+                                                    }
+                                                    "type_text" => {
+                                                        let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                                        let res = tokio::task::spawn_blocking(move || {
+                                                            let driver = NativeCuaDriver::new();
+                                                            maya_cua::CuaDriver::execute(&driver, &CuaAction::TypeText { text })
+                                                        }).await;
+                                                        match res {
+                                                            Ok(Ok(r)) => json!({ "ok": r.success, "message": r.message }),
+                                                            Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+                                                            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                                                        }
+                                                    }
+                                                    "press_key" => {
+                                                        let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                                        let res = tokio::task::spawn_blocking(move || {
+                                                            let driver = NativeCuaDriver::new();
+                                                            maya_cua::CuaDriver::execute(&driver, &CuaAction::PressKey { key })
+                                                        }).await;
+                                                        match res {
+                                                            Ok(Ok(r)) => json!({ "ok": r.success, "message": r.message }),
+                                                            Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
+                                                            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                                                        }
+                                                    }
                                                     "run_shell" => {
                                                         let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                                         if let Some(reason) = detect_dangerous_command(&command) {

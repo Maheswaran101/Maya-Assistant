@@ -71,6 +71,25 @@ impl NativeCuaDriver {
         }
     }
 
+    /// Escapes special Windows SendKeys metacharacters (`+^%~(){}[]`) for safe plain-text typing.
+    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+    fn escape_sendkeys_text(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        for ch in raw.chars() {
+            match ch {
+                '+' | '^' | '%' | '~' | '(' | ')' | '{' | '}' | '[' | ']' => {
+                    out.push('{');
+                    out.push(ch);
+                    out.push('}');
+                }
+                '\n' => out.push_str("{ENTER}"),
+                '\r' => {}
+                _ => out.push(ch),
+            }
+        }
+        out
+    }
+
     #[cfg(target_os = "windows")]
     fn run_powershell(script: &str) -> Result<CuaResult, CuaError> {
         let output = Command::new("powershell")
@@ -218,6 +237,19 @@ $items | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName): $($_.Curr
                     }))
                 }
             }
+            CuaAction::GetScreenInfo => {
+                #[cfg(target_os = "windows")]
+                {
+                    let script = "Add-Type -AssemblyName System.Windows.Forms; $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $p = [System.Windows.Forms.Cursor]::Position; \"screen=$($b.Width)x$($b.Height) cursor=$($p.X),$($p.Y)\"";
+                    return Self::run_powershell(script);
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    Err(CuaError::Driver(
+                        "Screen info requires Windows host desktop".to_string(),
+                    ))
+                }
+            }
             CuaAction::Click { x, y } => {
                 #[cfg(target_os = "windows")]
                 {
@@ -236,9 +268,9 @@ $items | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName): $($_.Curr
             CuaAction::TypeText { text } => {
                 #[cfg(target_os = "windows")]
                 {
-                    let escaped = text.replace('\'', "''");
+                    let safe_text = Self::escape_sendkeys_text(text).replace('\'', "''");
                     let script = format!(
-                        "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('{escaped}')"
+                        "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('{safe_text}')"
                     );
                     return Self::run_powershell(&script);
                 }
@@ -287,6 +319,14 @@ mod tests {
         assert_eq!(NativeCuaDriver::resolve_app_target("YouTube"), "https://www.youtube.com");
         assert_eq!(NativeCuaDriver::resolve_app_target("settings"), "ms-settings:");
         assert_eq!(NativeCuaDriver::resolve_app_target("brave"), "brave");
+    }
+
+    #[test]
+    fn escapes_sendkeys_special_chars() {
+        assert_eq!(
+            NativeCuaDriver::escape_sendkeys_text("a+b^(c)\n"),
+            "a{+}b{^}{(}c{)}{ENTER}"
+        );
     }
 
     #[test]
